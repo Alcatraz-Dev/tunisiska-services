@@ -9,19 +9,40 @@ export const createNewUser = async ({
   name,
   email,
   clerkId,
+  clerkProdId,
   pushToken,
 }: {
   name: string;
   email: string;
   clerkId: string;
+  clerkProdId?: string;
   pushToken: any;
 }) => {
+  const existing = await client.fetch(
+    `*[_type == "users" && (clerkId == $clerkId || (defined($prodId) && clerkProdId == $prodId))] | order(isAdmin desc, _updatedAt desc)[0]`,
+    { clerkId, prodId: clerkProdId || clerkId },
+  );
+  if (existing?._id) {
+    const patch: Record<string, any> = {};
+    if (clerkProdId && clerkProdId !== clerkId && existing.clerkProdId !== clerkProdId) {
+      patch.clerkProdId = clerkProdId;
+    }
+    if (pushToken && existing.expoPushToken !== pushToken) {
+      patch.expoPushToken = pushToken;
+    }
+    if (Object.keys(patch).length > 0) {
+      return client.patch(existing._id).set(patch).commit();
+    }
+    return existing;
+  }
+
   const user = await client.create({
     _type: "users",
     name,
     email,
     clerkId,
-    pushToken,
+    ...(clerkProdId && clerkProdId !== clerkId ? { clerkProdId } : {}),
+    ...(pushToken ? { expoPushToken: pushToken } : {}),
   });
   return user;
 };

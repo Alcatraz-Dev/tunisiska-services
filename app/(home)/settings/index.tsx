@@ -56,6 +56,12 @@ export default function SettingsScreen() {
           route: "/(home)/profile/personal-information",
         },
         {
+          icon: "key-outline" as const,
+          title: "Account recovery",
+          value: "",
+          route: "/recovery",
+        },
+        {
           icon: "headset-outline" as const,
           title: "Help & Support",
           value: "",

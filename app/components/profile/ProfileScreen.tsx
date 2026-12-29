@@ -21,6 +21,7 @@ import { showAlert } from "@/app/utils/showAlert";
 import * as Clipboard from "expo-clipboard";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { useAdminAccess } from "@/app/hooks/useAdminAccess";
+import { useWalletBalance } from "@/app/hooks/useWalletBalance";
 import { getClerkProfileFields } from "@/app/utils/clerkUser";
 
 type ProfileData = {
@@ -56,6 +57,7 @@ export default function ProfileScreen() {
   const { signOut } = useAuth();
   const { notifications } = useNotifications();
   const { isAdmin } = useAdminAccess();
+  const { points: walletPoints } = useWalletBalance();
 
   const [data, setData] = useState<ProfileData | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -67,7 +69,6 @@ export default function ProfileScreen() {
 
   const load = useCallback(() => {
     if (!isLoaded || !user) return;
-    const points = (user.unsafeMetadata?.points as number) || 0;
     const { firstName, lastName, imageUrl } = getClerkProfileFields(user);
 
     setData({
@@ -75,10 +76,10 @@ export default function ProfileScreen() {
       lastName,
       email: user.emailAddresses[0]?.emailAddress ?? "",
       imageUrl: imageUrl || undefined,
-      points,
-      membershipTier: getMembershipTier(points, language),
+      points: walletPoints,
+      membershipTier: getMembershipTier(walletPoints, language),
     });
-  }, [isLoaded, user]);
+  }, [isLoaded, user, walletPoints, language]);
 
   useEffect(() => {
     load();

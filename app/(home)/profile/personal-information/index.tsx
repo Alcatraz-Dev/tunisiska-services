@@ -16,7 +16,7 @@ import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, spacing } from "@/app/theme/spacing";
 import { showAlert } from "@/app/utils/showAlert";
-import { getClerkProfileFields } from "@/app/utils/clerkUser";
+import { getClerkProfileFields, getCanonicalUserId } from "@/app/utils/clerkUser";
 import { client } from "@/sanityClient";
 
 type Fields = {
@@ -108,10 +108,11 @@ export default function PersonalInformation() {
 
       // Best-effort sync to Sanity user record
       try {
+        const canonicalId = getCanonicalUserId(user);
         const fullName = `${next.firstName} ${next.lastName}`.trim();
         const sanityUser = await client.fetch<{ _id: string } | null>(
-          `*[_type == "users" && clerkId == $clerkId][0]{ _id }`,
-          { clerkId: user.id }
+          `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]{ _id }`,
+          { clerkId: canonicalId, prodId: user.id }
         );
         if (sanityUser?._id) {
           const patch: Record<string, string> = {};

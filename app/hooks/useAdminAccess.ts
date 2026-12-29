@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
 
 type AdminAccess = {
   isAdmin: boolean;
@@ -10,6 +11,7 @@ type AdminAccess = {
 /** Read admin status from the Sanity user record used by the admin console. */
 export function useAdminAccess(): AdminAccess {
   const { isLoaded, user } = useUser();
+  const canonicalId = getCanonicalUserId(user);
   const [access, setAccess] = useState<AdminAccess>({
     isAdmin: false,
     loading: true,
@@ -19,7 +21,7 @@ export function useAdminAccess(): AdminAccess {
   useEffect(() => {
     let active = true;
     if (!isLoaded) return () => { active = false; };
-    if (!user) {
+    if (!user || !canonicalId) {
       setAccess({ isAdmin: false, loading: false, error: false });
       return () => { active = false; };
     }
@@ -38,8 +40,8 @@ export function useAdminAccess(): AdminAccess {
     import("@/sanityClient")
       .then(({ client }) =>
         client.fetch<{ isAdmin?: boolean } | null>(
-          '*[_type == "users" && clerkId == $clerkId][0]{isAdmin}',
-          { clerkId: user.id },
+          '*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]{isAdmin}',
+          { clerkId: canonicalId, prodId: user.id },
         ),
       )
       .then((record) => {
@@ -51,7 +53,7 @@ export function useAdminAccess(): AdminAccess {
       });
 
     return () => { active = false; };
-  }, [isLoaded, user?.id]);
+  }, [isLoaded, canonicalId, user?.id]);
 
   return access;
 }

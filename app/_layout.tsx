@@ -1,6 +1,8 @@
 import { usePushNotifications } from "@/app/hooks/usePushNotifications";
-import { ClerkProvider, useAuth } from "@clerk/clerk-expo";
+import { ClerkProvider, useAuth, useUser } from "@clerk/clerk-expo";
 import { tokenCache } from "@clerk/clerk-expo/token-cache";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { setSanityAuthTokenGetter, refreshSanityAuthToken } from "@/sanityClient";
 import { useFonts } from "expo-font";
 import { Stack } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
@@ -18,6 +20,7 @@ import { useLanguage } from "./hooks/useLanguage";
 import LiveActivityBootstrap from "./components/LiveActivityBootstrap";
 import Animated from "react-native-reanimated";
 import { cssInterop } from "nativewind";
+import { ensureServerUserProfile } from "./services/userProfileApi";
 import "./global.css";
 
 // NativeWind maps `className` only for core React Native components. Reanimated's
@@ -29,15 +32,48 @@ SplashScreen.preventAutoHideAsync();
 
 
 function PushBootstrap() {
-  // The signed-in Clerk id is what ties a push token to a user record. Without
-  // it the device token is obtained but never saved, so broadcasts reach nobody.
-  const { userId } = useAuth();
-  const { syncNativeNotifyInbox } = usePushNotifications(userId);
+  // The canonical Clerk id (externalId in Prod for migrated users, else id)
+  // ties a push token to the user's existing Sanity record.
+  const { getToken } = useAuth();
+  const { user } = useUser();
+  const canonicalUserId = getCanonicalUserId(user) || null;
+  const { syncNativeNotifyInbox } = usePushNotifications(canonicalUserId);
+
+  useEffect(() => {
+    setSanityAuthTokenGetter(getToken);
+    const interval = setInterval(() => {
+      void refreshSanityAuthToken();
+    }, 45_000);
+    return () => {
+      clearInterval(interval);
+      setSanityAuthTokenGetter(null);
+    };
+  }, [getToken, canonicalUserId]);
 
   // Sync notifications on app start
   useEffect(() => {
     syncNativeNotifyInbox();
   }, [syncNativeNotifyInbox]);
+
+  // Idempotently ensure every signed-in user has a Sanity profile. This covers
+  // email/password registration and OAuth flows, including migrated users whose
+  // canonical ID comes from external_id. The server verifies the session token
+  // and derives the user ID itself, so the client cannot target another user.
+  useEffect(() => {
+    if (!canonicalUserId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const result = await ensureServerUserProfile(getToken);
+        if (!cancelled) console.log("✅ Profile ensured for signed-in user:", result?.user?._id || canonicalUserId);
+      } catch (error) {
+        if (!cancelled) console.warn("Profile bootstrap failed:", error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [canonicalUserId, getToken]);
 
   return null;
 }
@@ -116,6 +152,7 @@ export default function RootLayout() {
               <Stack screenOptions={{ headerShown: false }}>
                 <Stack.Screen name="(tabs)" />
                 <Stack.Screen name="(auth)" />
+                <Stack.Screen name="recovery" />
                 <Stack.Screen name="+not-found" />
               </Stack>
             </SafeAreaProvider>

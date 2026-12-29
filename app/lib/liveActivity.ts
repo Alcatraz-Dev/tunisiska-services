@@ -186,7 +186,7 @@ export async function startNextDepartureActivity(
   try {
     const language = useLanguageStore.getState().language;
     const departureTime = trip.departureDate.getTime();
-    return await native.start({
+    const params: StartActivityParams = {
       tripId: trip.id,
       routeLabel: localizedRouteLabel(trip, language),
       origin: localizedCity(trip.origin, language),
@@ -199,7 +199,44 @@ export async function startNextDepartureActivity(
       departureTimestamp: departureTime,
       capacity: trip.capacity ?? 0,
       available: trip.availableCapacity ?? trip.capacity ?? 0,
-    });
+    };
+    try {
+      return await native.start(params);
+    } catch (objectError: any) {
+      const msg = objectError?.message || String(objectError);
+      if (!msg.includes("arguments") && !msg.includes("expected")) {
+        throw objectError;
+      }
+      // The published v1.0.6 iOS binary exposes the legacy 11-argument
+      // native signature. Fall back to it so an EAS Update can deliver the
+      // current JS bundle without rebuilding or breaking Live Activities.
+      const legacyStart = native.start as unknown as (
+        tripId: string,
+        routeLabel: string,
+        origin: string,
+        destination: string,
+        vehicle: string,
+        language: string,
+        status: string,
+        timeZoneIdentifier: string,
+        departureTimestamp: number,
+        capacity: number,
+        available: number,
+      ) => Promise<string | null>;
+      return await legacyStart(
+        params.tripId,
+        params.routeLabel,
+        params.origin,
+        params.destination,
+        params.vehicle,
+        params.language,
+        params.status,
+        params.timeZoneIdentifier,
+        params.departureTimestamp ?? params.departureDate,
+        params.capacity,
+        params.available,
+      );
+    }
   } catch (error: any) {
     const msg = error?.message || String(error);
     if (!msg.includes("arguments") && !msg.includes("expected")) {

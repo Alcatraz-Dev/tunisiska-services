@@ -9,6 +9,7 @@ import {
   Platform,
 } from "react-native";
 import { useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
 import AppIcon from "@/app/components/ui/AppIcon";
@@ -136,7 +137,7 @@ export default function ServiceBooking({
       // Build order data based on service type
       const baseOrderData = {
         serviceType,
-        userId: user?.id!,
+        userId: getCanonicalUserId(user),
         customerInfo: {
           name: customerName,
           phone: customerPhone,

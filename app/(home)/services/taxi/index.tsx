@@ -1,4 +1,5 @@
 import PaymentStripeJS from "@/app/components/PaymentStripeJS";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 import {
   BookingScreen,
   BookingScroll,
@@ -25,12 +26,26 @@ import { Ionicons } from "@expo/vector-icons";
 import AppIcon from "@/app/components/ui/AppIcon";
 import PrimaryButton from "@/app/components/ui/PrimaryButton";
 import DateTimePicker from "@react-native-community/datetimepicker";
-import { useRouter } from "expo-router";
-import { useEffect, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { currentDateLocale } from "@/app/lib/time";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { translateNow } from "@/app/hooks/useTranslation";
-import { getClerkProfileFields } from "@/app/utils/clerkUser";
+import { getClerkProfileFields, getCanonicalUserId } from "@/app/utils/clerkUser";
+import { BookingQuote, pointsApi, TaxiQuoteInput } from "@/app/services/pointsApi";
+import { useWalletBalance } from "@/app/hooks/useWalletBalance";
+import {
+  clampCombinedPoints,
+  createBookingIdempotencyKey,
+  getBookingDisplayTotal,
+  getPointsUsedForPayment,
+  pointsForSek,
+  sekForPoints,
+} from "@/app/utils/bookingPoints";
+import {
+  showInsufficientPointsAlert,
+  showPointsPaymentError,
+} from "@/app/utils/pointsAlerts";
 import {
   Platform,
   SafeAreaView,
@@ -44,8 +59,11 @@ export default function Taxi() {
   const { language } = useLanguage();
   const isDark = resolvedTheme === "dark";
   const router = useRouter();
-  const { userId } = useAuth();
+  const { getToken } = useAuth();
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
   const { user } = useUser();
+  const userId = getCanonicalUserId(user);
 
   const [pickup, setPickup] = useState("");
   const [dropoff, setDropoff] = useState("");
@@ -65,27 +83,41 @@ export default function Taxi() {
   const [notes, setNotes] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [estimatedPrice, setEstimatedPrice] = useState(0);
+  const [quote, setQuote] = useState<BookingQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(true);
+  const quoteSequence = useRef(0);
   const [paymentMethod, setPaymentMethod] = useState<
     "stripe" | "points" | "combined" | "cash"
   >("cash");
-  const [currentUserPoints, setCurrentUserPoints] = useState(0);
   const [pointsToUse, setPointsToUse] = useState(0);
+  const {
+    points: walletPoints,
+    setPoints: setWalletPoints,
+    refresh: refreshWallet,
+  } = useWalletBalance();
 
-  // Pre-fill user information from Clerk
+  // Refresh the authoritative wallet whenever the booking screen regains focus.
+  useFocusEffect(
+    useCallback(() => {
+      void refreshWallet();
+    }, [refreshWallet]),
+  );
+
+  // Pre-fill user information from Clerk; the wallet hook loads the
+  // authoritative server balance.
   useEffect(() => {
     if (user) {
       const { fullName, phoneNumber } = getClerkProfileFields(user);
       const emailAddress = user.primaryEmailAddress?.emailAddress || "";
-      const userPoints = (user.unsafeMetadata as any)?.points || 0;
 
       if (fullName && !passengerName) setPassengerName(fullName);
       if (phoneNumber && !phone) setPhone(phoneNumber);
       if (emailAddress && !email) setEmail(emailAddress);
-      setCurrentUserPoints(userPoints);
     }
   }, [user]);
 
-  // Calculate estimated price whenever relevant fields change
+  // Show the local estimate immediately, then replace it with the
+  // server-authorized quote. Payment and order storage use only the quote.
   useEffect(() => {
     const distance = 15; // km - placeholder, should use maps API in production
     const scheduledDateTime = date
@@ -98,101 +130,140 @@ export default function Taxi() {
         ).toISOString()
       : undefined;
     const passengerCount = parseInt(passengers) || 1;
-    const price = TaxiOrderService.calculateTaxiPrice(
+    const localPrice = TaxiOrderService.calculateTaxiPrice(
       distance,
       isRoundTrip,
       scheduledDateTime,
       passengerCount
     );
-    setEstimatedPrice(price);
+    setEstimatedPrice(localPrice);
+    setQuote(null);
+    setQuoteLoading(true);
+    const sequence = ++quoteSequence.current;
+
+    if (!scheduledDateTime) {
+      setQuoteLoading(false);
+      return;
+    }
+
+    pointsApi
+      .getBookingQuote(getTokenRef.current, {
+        service: "taxi",
+        scheduledDateTime,
+        timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+        isRoundTrip,
+        passengers: passengerCount,
+      })
+      .then((serverQuote) => {
+        if (sequence !== quoteSequence.current) return;
+        setQuote(serverQuote);
+        setEstimatedPrice(serverQuote.amountSek);
+      })
+      .catch((error) => {
+        if (sequence !== quoteSequence.current) return;
+        console.warn("Could not load server booking quote:", error);
+        setQuote(null);
+      })
+      .finally(() => {
+        if (sequence === quoteSequence.current) setQuoteLoading(false);
+      });
   }, [isRoundTrip, date, time, passengers]);
 
   const handlePointsChange = (points: string) => {
-    const pointsNum = parseInt(points) || 0;
-    const maxPoints = Math.min(currentUserPoints, estimatedPrice * 10); // Assuming 1 SEK = 10 points
-    setPointsToUse(Math.min(pointsNum, maxPoints));
+    const pointsNum = parseInt(points, 10) || 0;
+    setPointsToUse(clampCombinedPoints(pointsNum, estimatedPrice, walletPoints));
   };
 
-  const getFinalPrice = () => {
-    const pointsValue = pointsToUse / 10; // Convert points to SEK
-    return Math.max(0, estimatedPrice - pointsValue);
+  const getFinalPrice = () =>
+    getBookingDisplayTotal(paymentMethod, estimatedPrice, pointsToUse);
+
+  type PaymentResult = {
+    success: boolean;
+    pointsSpent?: number;
+    spendTransactionId?: string;
+    errorShown?: boolean;
   };
 
   // Real payment processing function
   const processPayment = async (
     method: string,
-    amount: number
-  ): Promise<boolean> => {
+    amount: number,
+    bookingQuote: BookingQuote | null,
+    bookingParams: TaxiQuoteInput,
+  ): Promise<PaymentResult> => {
     console.log(`Processing ${method} payment for ${amount} SEK`);
+
+    if (!ONLINE_PAYMENTS_ENABLED && (method === "stripe" || method === "combined")) {
+      showAlert("Online payments unavailable", ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE);
+      return { success: false, errorShown: true };
+    }
 
     if (method === "cash") {
       // Cash payment - no processing needed, payment collected by driver
-      return true;
+      return { success: true };
     }
 
     if (method === "points") {
-      // Points payment - deduct from user points
-      // Assuming 1 point = 0.1 SEK, so amount * 10 points needed
-      const pointsNeeded = amount * 10;
+      // Points payment - pay the full booking price in points.
+      const pointsNeeded = bookingQuote?.pointsRequired ?? pointsForSek(amount);
+      const idempotencyKey = createBookingIdempotencyKey("taxi_spend");
       console.log(`Deducting ${pointsNeeded} points from user`);
 
       try {
-        // Use the user from the component state (already available)
         if (!user) {
-          throw new Error("User not authenticated");
+          showAlert("Error", "You must be signed in to book.");
+          return { success: false, errorShown: true };
+        }
+        if (!bookingQuote) {
+          showAlert("Error", "Could not verify the current price. Please try again.");
+          return { success: false, errorShown: true };
         }
 
-        const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-        if (currentPoints < pointsNeeded) {
-          showAlert(
-            translateNow("Not enough points", language),
-            translateNow(
-              "You have {have} points but need {need} points for this payment. Would you like to top up?",
-              language,
-            )
-              .replace("{have}", String(currentPoints))
-              .replace("{need}", String(pointsNeeded)),
-            [
-              { text: translateNow("Cancel", language), style: "cancel" },
-              {
-                text: translateNow("Top up points", language),
-                onPress: () => {
-                  router.push("/profile/wallet");
-                },
-              },
-            ]
-          );
-          return false;
-        }
-
-        // Update user points in Clerk
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsNeeded,
+        const spendRes = await pointsApi.spendPoints(
+          getToken,
+          pointsNeeded,
+          "Taxibokning med poäng",
+          {
+            idempotencyKey,
+            amountSek: amount,
+            mode: "full",
+            quoteId: bookingQuote.quoteId,
+            service: "taxi",
+            bookingParams,
           },
-        });
-
-        // Update local state
-        setCurrentUserPoints(currentPoints - pointsNeeded);
+        );
+        setWalletPoints(spendRes.points);
+        await user.reload().catch(() => {});
 
         console.log(
           `Points payment successful: ${pointsNeeded} points deducted`
         );
-        return true;
+        return {
+          success: true,
+          pointsSpent: pointsNeeded,
+          spendTransactionId: spendRes.transaction.id,
+        };
       } catch (error) {
         console.error("Points payment failed:", error);
-        return false;
+        const shown = showPointsPaymentError(error, language, pointsNeeded);
+        await refreshWallet();
+        if (!shown) {
+          showAlert("Payment failed", "Payment could not be completed. Please try again.");
+        }
+        return { success: false, errorShown: true };
       }
     }
 
     if (method === "combined") {
-      // Combined payment - calculate points and remaining amount for Stripe
-      const maxPointsValue = Math.min(amount * 0.5, 100); // Max 50% or 100 SEK with points
-      const pointsToUse = Math.min(maxPointsValue * 10, 1000); // Max 1000 points
-      const pointsValue = pointsToUse / 10;
-      const remainingAmount = amount - pointsValue;
+      // Combined payment - use the entered points amount for display and debit.
+      const combinedPoints = clampCombinedPoints(pointsToUse, amount, walletPoints);
+      if (combinedPoints <= 0) {
+        showAlert("Error", "Enter the points you want to use for this payment.");
+        return { success: false, errorShown: true };
+      }
+      const pointsValue = sekForPoints(combinedPoints);
+      const remainingAmount = Math.max(0, amount - pointsValue);
+      const idempotencyKey = createBookingIdempotencyKey("taxi_combined_spend");
 
       console.log(
         `Combined payment: ${pointsValue} SEK with points, ${remainingAmount} SEK with Stripe`
@@ -201,63 +272,65 @@ export default function Taxi() {
       // First deduct points
       try {
         if (!user) {
-          throw new Error("User not authenticated");
+          showAlert("Error", "You must be signed in to book.");
+          return { success: false, errorShown: true };
         }
 
-        const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-        if (currentPoints < pointsToUse) {
-          showAlert(
-            translateNow("Not enough points", language),
-            translateNow(
-              "You have {have} points but need {need} points for this payment. Would you like to top up?",
-              language,
-            )
-              .replace("{have}", String(currentPoints))
-              .replace("{need}", String(pointsToUse)),
-            [
-              { text: translateNow("Cancel", language), style: "cancel" },
-              {
-                text: translateNow("Top up points", language),
-                onPress: () => {
-                  router.push("/profile/wallet");
-                },
-              },
-            ]
-          );
-          return false;
-        }
-
-        // Deduct points first
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsToUse,
+        const spendRes = await pointsApi.spendPoints(
+          getToken,
+          combinedPoints,
+          "Taxibokning (delbetalning med poäng)",
+          {
+            idempotencyKey,
+            amountSek: amount,
+            mode: "partial",
+            ...(bookingQuote
+              ? {
+                  quoteId: bookingQuote.quoteId,
+                  service: "taxi",
+                  bookingParams,
+                }
+              : {}),
           },
-        });
-
-        console.log(`Points deducted: ${pointsToUse} points`);
+        );
+        setWalletPoints(spendRes.points);
+        console.log(`Points deducted: ${combinedPoints} points`);
 
         // Then process Stripe payment for remaining amount
         if (remainingAmount > 0) {
-          const stripeSuccess = await processPayment("stripe", remainingAmount);
-          if (!stripeSuccess) {
-            // Refund points if Stripe fails
-            await user.update({
-              unsafeMetadata: {
-                ...user.unsafeMetadata,
-                points:
-                  ((user.unsafeMetadata as any)?.points || 0) + pointsToUse,
-              },
-            });
-            return false;
+                      const stripeResult = await processPayment("stripe", remainingAmount, bookingQuote, bookingParams);
+          if (!stripeResult.success) {
+            const refundRes = await pointsApi
+              .refundPoints(
+                getToken,
+                combinedPoints,
+                "Återbetalning efter avbruten Stripe-betalning",
+                {
+                  idempotencyKey: createBookingIdempotencyKey("taxi_combined_refund"),
+                  originalTransactionId: spendRes.transaction.id,
+                },
+              )
+              .catch(() => null);
+            if (refundRes) setWalletPoints(refundRes.points);
+            await refreshWallet();
+            return { success: false, errorShown: true };
           }
         }
 
-        return true;
+        await user.reload().catch(() => {});
+        return {
+          success: true,
+          pointsSpent: combinedPoints,
+          spendTransactionId: spendRes.transaction.id,
+        };
       } catch (error) {
         console.error("Combined payment failed:", error);
-        return false;
+        const shown = showPointsPaymentError(error, language, combinedPoints);
+        await refreshWallet();
+        if (!shown) {
+          showAlert("Payment failed", "Payment could not be completed. Please try again.");
+        }
+        return { success: false, errorShown: true };
       }
     }
 
@@ -266,14 +339,12 @@ export default function Taxi() {
         // Web Stripe implementation
         try {
           const { loadStripe } = require("@stripe/stripe-js");
-          const stripe = await loadStripe(
-            process.env.EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY ||
-              "pk_live_51RBxpfC4Cy0OOwANyH44YXC4575IBb61dzwArC9MdhDmynSQTJ1gsLmfk8Az4SyhYiVjmyNZ3YOwHE1agKLGvajy00Py46dvKO"
-          );
+          const stripeKey = process.env.EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY;
+          const stripe = stripeKey ? await loadStripe(stripeKey) : null;
 
           if (!stripe) {
             showAlert("Error", "Stripe is not available on web");
-            return false;
+            return { success: false, errorShown: true };
           }
 
           const { getBestServerURL } = await import("@/app/config/stripe");
@@ -309,15 +380,15 @@ export default function Taxi() {
           if (error) {
             console.error("Stripe redirect error:", error);
             showAlert("Payment failed", error.message);
-            return false;
+            return { success: false, errorShown: true };
           }
 
           console.log("Stripe web payment successful");
-          return true;
+          return { success: true };
         } catch (error: any) {
           console.error("Stripe web payment failed:", error);
           showAlert("Error", "Payment failed: " + error.message);
-          return false;
+          return { success: false, errorShown: true };
         }
       }
 
@@ -344,14 +415,14 @@ export default function Taxi() {
 
         // Since Stripe is not available on web, just show message
         console.log("Stripe payment not available on web");
-        return false;
+        return { success: false, errorShown: true };
       } catch (error: any) {
         console.error("Stripe payment error:", error);
-        return false;
+        return { success: false, errorShown: true };
       }
     }
 
-    return false;
+    return { success: false, errorShown: true };
   };
 
   // Send order confirmation notification
@@ -465,23 +536,108 @@ export default function Taxi() {
       return;
     }
 
+    const bookingParams: TaxiQuoteInput = {
+      service: "taxi",
+      scheduledDateTime: scheduledDateTime.toISOString(),
+      timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+      isRoundTrip,
+      passengers: passengerCount,
+    };
+
+    // Confirm against a fresh server quote. If the payable amount changed
+    // after it was shown, never deduct silently: require explicit reconfirmation.
+    let freshQuote: BookingQuote;
+    try {
+      freshQuote = await pointsApi.getBookingQuote(getToken, bookingParams);
+    } catch (error) {
+      console.warn("Could not verify booking quote:", error);
+      showAlert("Error", "Could not verify the current price. Please try again.");
+      return;
+    }
+
+    // Always reload the authoritative wallet before confirmation. Another
+    // device may have changed the balance since this screen opened.
+    const walletSnapshot = await refreshWallet();
+    if (!walletSnapshot) {
+      showAlert("Error", "Could not load your current points balance. Please try again.");
+      return;
+    }
+    if (
+      paymentMethod === "points" &&
+      walletSnapshot.points < freshQuote.pointsRequired
+    ) {
+      showInsufficientPointsAlert(
+        walletSnapshot.points,
+        freshQuote.pointsRequired,
+        language,
+      );
+      return;
+    }
+
+    if (
+      !quote ||
+      freshQuote.amountSek !== quote.amountSek ||
+      freshQuote.pointsRequired !== quote.pointsRequired
+    ) {
+      const previousAmount = quote?.amountSek ?? estimatedPrice;
+      const previousPoints =
+        quote?.pointsRequired ?? pointsForSek(estimatedPrice);
+      setQuote(freshQuote);
+      setEstimatedPrice(freshQuote.amountSek);
+      showAlert(
+        "Price updated",
+        `The booking price changed from ${previousAmount} SEK (${previousPoints} points) to ${freshQuote.amountSek} SEK (${freshQuote.pointsRequired} points). Confirm the new total to continue.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Confirm",
+            onPress: () => {
+              void submitBooking(freshQuote, bookingParams);
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    await submitBooking(freshQuote, bookingParams);
+  };
+
+  const submitBooking = async (
+    bookingQuote: BookingQuote,
+    bookingParams: TaxiQuoteInput,
+  ) => {
     setIsLoading(true);
+    let paymentResult: PaymentResult = { success: true };
+
+    const rollbackPoints = async () => {
+      if (!paymentResult.spendTransactionId || !paymentResult.pointsSpent) return true;
+      try {
+        const refundRes = await pointsApi.refundPoints(
+          getToken,
+          paymentResult.pointsSpent,
+          "Återbetalning efter misslyckad bokning",
+          {
+            idempotencyKey: createBookingIdempotencyKey("taxi_refund"),
+            originalTransactionId: paymentResult.spendTransactionId,
+          },
+        );
+        setWalletPoints(refundRes.points);
+        await refreshWallet();
+        return true;
+      } catch (refundError) {
+        console.error("Points rollback failed:", refundError);
+        await refreshWallet();
+        return false;
+      }
+    };
 
     try {
-      // Combine date and time for scheduledDateTime
-      const scheduledDateTime = new Date(date);
-      scheduledDateTime.setHours(time.getHours(), time.getMinutes(), 0, 0);
+      const scheduledDateTime = new Date(bookingParams.scheduledDateTime);
 
-      // Calculate estimated distance (placeholder - in real app, use maps API)
-      const estimatedDistance = 15; // km
-
-      // Calculate price with scheduled time for surcharges and passenger count
-      const totalPrice = TaxiOrderService.calculateTaxiPrice(
-        estimatedDistance,
-        isRoundTrip,
-        scheduledDateTime.toISOString(),
-        parseInt(passengers)
-      );
+      const estimatedDistance = 15;
+      // Payment and order storage use the exact server-authorized quote.
+      const totalPrice = bookingQuote.amountSek;
 
       // Handle payment processing based on method
       if (paymentMethod !== "cash") {
@@ -489,18 +645,25 @@ export default function Taxi() {
         console.log(
           `Processing ${paymentMethod} payment for ${totalPrice} SEK`
         );
-        const paymentSuccess = await processPayment(paymentMethod, totalPrice);
-        if (!paymentSuccess) {
-          showAlert(
-            "Payment failed",
-            "Payment could not be completed. Please try again."
-          );
+        paymentResult = await processPayment(
+          paymentMethod,
+          totalPrice,
+          bookingQuote,
+          bookingParams,
+        );
+        if (!paymentResult.success) {
           setIsLoading(false);
           return;
         }
         console.log(`${paymentMethod} payment successful`);
       }
       // For cash payment, no processing needed - payment will be collected by driver
+
+      const pointsUsedForOrder =
+        paymentResult.pointsSpent ??
+        (paymentMethod === "points"
+          ? bookingQuote.pointsRequired
+          : getPointsUsedForPayment(paymentMethod, totalPrice, pointsToUse));
 
       const orderData: TaxiOrderData = {
         userId,
@@ -512,8 +675,8 @@ export default function Taxi() {
         pickupAddress: pickup,
         destinationAddress: dropoff,
         scheduledDateTime: scheduledDateTime.toISOString(),
-        numberOfPassengers: parseInt(passengers),
-        isRoundTrip,
+        numberOfPassengers: bookingParams.passengers,
+        isRoundTrip: bookingParams.isRoundTrip,
         returnDateTime: isRoundTrip
           ? (() => {
               const returnDateTime = new Date(returnDate);
@@ -529,7 +692,7 @@ export default function Taxi() {
         estimatedDistance,
         totalPrice,
         paymentMethod,
-        pointsUsed: pointsToUse,
+        pointsUsed: pointsUsedForOrder,
         notes: notes || undefined,
       };
 
@@ -555,14 +718,19 @@ export default function Taxi() {
         setPaymentMethod("cash");
         router.back();
       } else {
+        const refunded = await rollbackPoints();
         showAlert(
           "Booking failed",
-          result.error || "Could not create booking. Please try again."
+          `${result.error || "Could not create booking. Please try again."}${refunded ? "" : " Points refund is pending. Please contact support."}`
         );
       }
     } catch (error: any) {
       console.error("Booking error:", error);
-      showAlert("Error", "Something went wrong. Please try again.");
+      const refunded = await rollbackPoints();
+      showAlert(
+        "Error",
+        `${error?.message || "Something went wrong. Please try again."}${refunded ? "" : " Points refund is pending. Please contact support."}`
+      );
     } finally {
       setIsLoading(false);
     }
@@ -756,9 +924,10 @@ export default function Taxi() {
               <PaymentMethodPicker
                 value={paymentMethod}
                 onChange={setPaymentMethod}
-                points={currentUserPoints}
+                points={walletPoints}
                 pointsUsed={pointsToUse}
                 onPointsChange={(value) => handlePointsChange(String(value))}
+                requiredPoints={pointsForSek(estimatedPrice)}
                 cashLabel="Cash on pickup"
                 cashHint="Pay the driver when you are picked up"
                 cardHint="Pay securely by card now"
@@ -766,12 +935,12 @@ export default function Taxi() {
 
         <BookingSummary
           rows={[{ label: "Base price", value: estimatedPrice + " SEK" }]}
-          total={(paymentMethod === "cash" || paymentMethod === "stripe" ? estimatedPrice : getFinalPrice()) + " SEK"}
+          total={getFinalPrice() + " SEK"}
         />
 
       </BookingScroll>
 
-      <BookingFooter total={(paymentMethod === "cash" || paymentMethod === "stripe" ? estimatedPrice : getFinalPrice()) + " SEK"}>
+      <BookingFooter total={getFinalPrice() + " SEK"}>
         {/* Confirm Booking */}
         {paymentMethod === "stripe" ||
         (paymentMethod === "combined" && getFinalPrice() > 0) ? (
@@ -810,6 +979,8 @@ export default function Taxi() {
             loading={isLoading}
             disabled={
               isLoading ||
+              quoteLoading ||
+              !quote ||
               !pickup.trim() ||
               !dropoff.trim() ||
               !passengerName.trim() ||

@@ -856,6 +856,11 @@ const CORE_COPY: Record<string, Partial<Record<"en" | "sv" | "ar", string>>> = {
     sv: "Du har {have} poäng men behöver {need} poäng för den här betalningen. Vill du fylla på?",
     ar: "لديك {have} نقطة وتحتاج {need} نقطة لهذه الدفعة. هل تريد الشحن؟",
   },
+  "You have {have} points but need {need} points for this payment.": {
+    en: "You have {have} points but need {need} points for this payment.",
+    sv: "Du har {have} poäng men behöver {need} poäng för den här betalningen.",
+    ar: "لديك {have} نقطة وتحتاج {need} نقطة لهذه الدفعة.",
+  },
 };
 
 /**

@@ -8,7 +8,9 @@ import { showAlert } from "@/app/utils/showAlert";
 
 // No Stripe imports needed - using universal implementation
 
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
 import { Ionicons } from "@expo/vector-icons";
 import AppIcon from "@/app/components/ui/AppIcon";
 import PrimaryButton from "@/app/components/ui/PrimaryButton";
@@ -39,6 +41,7 @@ import Animated, {
 import { SafeAreaView } from "react-native-safe-area-context";
 import PaymentStripeJS from "@/app/components/PaymentStripeJS";
 import RedirectIfSignedOut from "@/app/components/RedirectIfSignedOut";
+import { ONLINE_PAYMENTS_ENABLED, WALLET_TOPUP_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 
 interface Referral {
   id: string;
@@ -69,10 +72,10 @@ export default function Wallet() {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
   const router = useRouter();
 
-  // Stripe is available on both web and native platforms
-  const stripeAvailable = true;
+  const stripeAvailable = ONLINE_PAYMENTS_ENABLED;
 
   const [points, setPoints] = useState(0);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -83,44 +86,16 @@ export default function Wallet() {
 
   const loadWalletData = useCallback(async () => {
     if (!user) return;
-
-    // Get points from Sanity as the source of truth
     try {
-      const { client } = await import('@/sanityClient');
-      const sanityUser = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user.id }
-      );
-
-      const metadata = user.unsafeMetadata as UserMetadata;
-      const sanityPoints = sanityUser?.points ?? 0;
-
-      // Use Sanity points as the definitive source
-      setPoints(sanityPoints);
-      setTransactions(metadata.transactions ?? []);
-      setLastRewardDate(metadata.lastRewardDate ?? null);
-      setStreak(metadata.streak ?? 0);
-
-      // Sync Clerk metadata to match Sanity
-      if (metadata.points !== sanityPoints) {
-        console.log(`🔄 Syncing Clerk metadata to match Sanity: ${metadata.points ?? 0} -> ${sanityPoints}`);
-        await user.update({
-          unsafeMetadata: {
-            ...metadata,
-            points: sanityPoints,
-          }
-        });
-      }
+      const snapshot = await pointsApi.getWallet(getToken);
+      setPoints(snapshot.points);
+      setTransactions(snapshot.transactions ?? []);
+      setLastRewardDate(snapshot.lastRewardDate ?? null);
+      setStreak(snapshot.streak ?? 0);
     } catch (error) {
-      console.error('Error loading points from Sanity:', error);
-      // Fallback to Clerk metadata if Sanity fails
-      const metadata = user.unsafeMetadata as UserMetadata;
-      setPoints(metadata.points ?? 0);
-      setTransactions(metadata.transactions ?? []);
-      setLastRewardDate(metadata.lastRewardDate ?? null);
-      setStreak(metadata.streak ?? 0);
+      console.warn('Could not load authoritative wallet:', error);
     }
-  }, [user]);
+  }, [user, getToken]);
 
   useEffect(() => {
     if (isLoaded && user) {
@@ -138,152 +113,55 @@ export default function Wallet() {
 
   const walletValue = (points / 100) * 10;
 
-  const updateUserData = (
-    newPoints: number,
-    newTransactions: Transaction[],
-    newLastRewardDate?: string,
-    newStreak?: number
-  ) => {
-    setPoints(newPoints);
-    setTransactions(newTransactions);
-    if (newLastRewardDate) setLastRewardDate(newLastRewardDate);
-    if (newStreak !== undefined) setStreak(newStreak);
-
-    user?.update({
-      unsafeMetadata: {
-        ...(user?.unsafeMetadata as UserMetadata),
-        points: newPoints,
-        transactions: newTransactions,
-        lastRewardDate: newLastRewardDate ?? lastRewardDate,
-        streak: newStreak ?? streak,
-      },
-    });
-  };
-
   const handleDailyReward = async () => {
     const today = new Date().toISOString().split("T")[0];
     if (lastRewardDate === today) {
       return showAlert("Redan hämtad", "Du har redan hämtat dagens belöning!");
     }
 
-    const newStreak = streak >= 7 ? 1 : streak + 1;
-
-    const rewardPoints = 10 * newStreak;
-    const newPoints = points + rewardPoints;
-    const newTx: Transaction = {
-      id: Date.now().toString(),
-      type: "earned",
-      points: rewardPoints,
-      description: `Dag ${newStreak} belöning 🎁`,
-      date: new Date().toISOString(),
-    };
-    updateUserData(newPoints, [newTx, ...transactions], today, newStreak);
-
-    // Also update points in Sanity database
     try {
-      const { client } = await import('@/sanityClient');
-      const userDoc = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user?.id }
-      );
-
-      if (userDoc) {
-        await client
-          .patch(userDoc._id)
-          .set({ points: newPoints })
-          .commit();
+      const result = await pointsApi.claimDailyReward(getToken);
+      setPoints(result.points);
+      setTransactions(result.transactions);
+      setLastRewardDate(result.lastRewardDate);
+      setStreak(result.streak);
+      await user?.reload();
+    } catch (error: any) {
+      const msg = error?.message || "Kunde inte hämta dagens belöning.";
+      if (msg.toLowerCase().includes("already claimed")) {
+        setLastRewardDate(today);
+        showAlert("Redan hämtad", "Du har redan hämtat dagens belöning!");
       } else {
-        await client.create({
-          _type: 'users',
-          clerkId: user?.id,
-          email: user?.primaryEmailAddress?.emailAddress || '',
-          points: newPoints,
-        });
+        showAlert("Fel", msg);
       }
-
-      console.log(`✅ Updated Sanity points after daily reward: ${newPoints}`);
-    } catch (error) {
-      console.error('❌ Error updating Sanity points after daily reward:', error);
     }
-
-    // showAlert("🎉 Belöning hämtad!", `Du fick ${rewardPoints} poäng`);
   };
 
-  const handlePaymentSuccess = async (purchasedPoints: number, amountPaid: number) => {
-    console.log("💎 [PAYMENT SUCCESS] Adding", purchasedPoints, "points to user");
+  const handlePaymentSuccess = async (purchasedPoints: number, amountPaid: number, sessionId?: string) => {
+    console.log("💎 [PAYMENT SUCCESS] Confirming Stripe purchase", { purchasedPoints, amountPaid, hasSessionId: Boolean(sessionId) });
 
     if (!user) return;
 
     try {
-      // Get current points from Sanity
-      const { client } = await import('@/sanityClient');
-      const userDoc = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user.id }
-      );
+      if (sessionId) {
+        const result = await pointsApi.confirmStripePurchase(getToken, { sessionId });
+        setPoints(result.points);
+        setTransactions(result.transactions);
+        await user.reload();
 
-      const currentSanityPoints = userDoc?.points ?? 0;
-      const newPoints = currentSanityPoints + purchasedPoints;
-
-      // Update points in Sanity
-      if (userDoc) {
-        await client
-          .patch(userDoc._id)
-          .set({ points: newPoints })
-          .commit();
-      } else {
-        // Create user document if it doesn't exist
-        await client.create({
-          _type: 'users',
-          clerkId: user.id,
-          email: user.primaryEmailAddress?.emailAddress || '',
-          points: newPoints,
-        });
+        setTimeout(() => {
+          showAlert(
+            "🎉 Poäng tillagda!",
+            `Grattis! Du har nu ${result.points} poäng i din wallet.\n\nDin senaste transaktion:\n+${result.creditedPoints || purchasedPoints} poäng för ${amountPaid} SEK`
+          );
+        }, 500);
+        return;
       }
 
-      // Update Clerk metadata to match
-      const metadata = user.unsafeMetadata as UserMetadata;
-      await user.update({
-        unsafeMetadata: {
-          ...metadata,
-          points: newPoints,
-        }
-      });
-
-      // Add transaction record
-      const newTx: Transaction = {
-        id: Date.now().toString(),
-        type: "earned",
-        points: purchasedPoints,
-        description: `Köp av ${purchasedPoints} poäng för ${amountPaid} SEK 💳`,
-        date: new Date().toISOString(),
-      };
-
-      const updatedTransactions = [newTx, ...(metadata.transactions ?? [])];
-
-      // Update transactions in Clerk metadata
-      await user.update({
-        unsafeMetadata: {
-          ...metadata,
-          points: newPoints,
-          transactions: updatedTransactions,
-        }
-      });
-
-      // Update local state
-      setPoints(newPoints);
-      setTransactions(updatedTransactions);
-
-      console.log("✅ [PAYMENT SUCCESS] User now has", newPoints, "total points");
-
-      // Show success celebration
+      await loadWalletData();
       setTimeout(() => {
-        showAlert(
-          "🎉 Poäng tillagda!",
-          `Grattis! Du har nu ${newPoints} poäng i din wallet.\n\nDin senaste transaktion:\n+${purchasedPoints} poäng för ${amountPaid} SEK`
-        );
-      }, 500); // Small delay to let the payment success alert show first
-
+        showAlert("Betalning mottagen", "Ditt saldo uppdateras så snart betalningen har bekräftats.");
+      }, 500);
     } catch (error) {
       console.error('❌ Error updating points after payment:', error);
       showAlert("Fel", "Poängen kunde inte uppdateras. Kontakta support.");
@@ -442,63 +320,78 @@ export default function Wallet() {
           <PrimaryButton label="Tjäna poäng" variant="secondary" onPress={() => router.push("/profile/referral-users")} style={{ flex: 1 }} />
           <PrimaryButton label="Överför poäng" onPress={() => router.push("/(home)/profile/transfer-points")} style={{ flex: 1 }} />
         </View>
-        {/* Premium Payment Cards - Smaller Enhanced Design */}
-        <View className="flex-row items-center justify-between mb-2 mt-2">
-          <AutoText
-            className={`text-lg font-bold mt-4 ${isDark ? "text-white" : "text-gray-900"
-              }`}
-          >
-            Köp poäng
-          </AutoText>
-          <AutoText
-            className={`text-xs  mt-4 bg-green-500 bg-opacity-10 px-3 py-1 rounded-full `}
-          >
-            Premium medlemskap
-          </AutoText>
-        </View>
-
-        <AutoText
-          className={`text-xs mb-4 ${isDark ? "text-gray-400" : "text-gray-600"
-            }`}
-        >
-          Välj mellan Bankkort, Klarna, Apple Pay, Google Pay ... och fler !
-        </AutoText>
-
-        <View className="mt-4 flex-row flex-wrap justify-between gap-2">
-          {topUps.map((topUp, index) => {
-            const isLastTwo = index >= topUps.length - 2; // last two items
-            const isPopular = index === 1; // Make the second option "popular"
-            return (
-              <Animated.View
-                key={topUp.amount}
-                entering={FadeIn.duration(500).delay(index * 100)}
-                exiting={FadeOut.duration(500)}
-                className={`relative rounded-xl overflow-hidden ${isLastTwo ? "w-[48%]" : "w-[30%]"
+        {/* Online top-up is paused until the client's Stripe account is ready. */}
+        {stripeAvailable ? (
+          <>
+            <View className="flex-row items-center justify-between mb-2 mt-2">
+              <AutoText
+                className={`text-lg font-bold mt-4 ${isDark ? "text-white" : "text-gray-900"
                   }`}
               >
-                {isPopular && (
-                  <View className="absolute top-4 right-0 z-10">
-                    <View className="bg-orange-500 px-2 py-1 rounded-bl-lg rounded-tr-lg shadow-lg">
-                      <AutoText className="text-white text-[8px] font-bold">
-                        POPULÄR
-                      </AutoText>
-                    </View>
-                  </View>
-                )}
+                Köp poäng
+              </AutoText>
+              <AutoText
+                className={`text-xs  mt-4 bg-green-500 bg-opacity-10 px-3 py-1 rounded-full `}
+              >
+                Premium medlemskap
+              </AutoText>
+            </View>
 
-                <PaymentStripeJS
-                  amount={topUp.amount}
-                  points={topUp.points}
-                  isDark={isDark}
-                  onPaymentSuccess={handlePaymentSuccess}
-                  disableAll={globalDisable}
-                  setDisableAll={setGlobalDisable}
-                  isWallet={true}
-                />
-              </Animated.View>
-            );
-          })}
-        </View>
+            <AutoText
+              className={`text-xs mb-4 ${isDark ? "text-gray-400" : "text-gray-600"
+                }`}
+            >
+              Välj mellan Bankkort, Klarna, Apple Pay, Google Pay ... och fler !
+            </AutoText>
+
+            <View className="mt-4 flex-row flex-wrap justify-between gap-2">
+              {topUps.map((topUp, index) => {
+                const isLastTwo = index >= topUps.length - 2; // last two items
+                const isPopular = index === 1; // Make the second option "popular"
+                return (
+                  <Animated.View
+                    key={topUp.amount}
+                    entering={FadeIn.duration(500).delay(index * 100)}
+                    exiting={FadeOut.duration(500)}
+                    className={`relative rounded-xl overflow-hidden ${isLastTwo ? "w-[48%]" : "w-[30%]"
+                      }`}
+                  >
+                    {isPopular && (
+                      <View className="absolute top-4 right-0 z-10">
+                        <View className="bg-orange-500 px-2 py-1 rounded-bl-lg rounded-tr-lg shadow-lg">
+                          <AutoText className="text-white text-[8px] font-bold">
+                            POPULÄR
+                          </AutoText>
+                        </View>
+                      </View>
+                    )}
+
+                    <PaymentStripeJS
+                      amount={topUp.amount}
+                      points={topUp.points}
+                      isDark={isDark}
+                      onPaymentSuccess={handlePaymentSuccess}
+                      disableAll={globalDisable}
+                      setDisableAll={setGlobalDisable}
+                      isWallet={true}
+                    />
+                  </Animated.View>
+                );
+              })}
+            </View>
+          </>
+        ) : (
+          <View
+            className={`mt-6 rounded-2xl p-4 ${isDark ? "bg-dark-card" : "bg-light-card"}`}
+          >
+            <AutoText className={`text-base font-bold ${isDark ? "text-white" : "text-gray-900"}`}>
+              Köp poäng
+            </AutoText>
+            <AutoText className={`mt-2 text-xs ${isDark ? "text-gray-300" : "text-gray-600"}`}>
+              {WALLET_TOPUP_UNAVAILABLE_MESSAGE}
+            </AutoText>
+          </View>
+        )}
 
         {/* Transaction History */}
         <AutoText

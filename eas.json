@@ -23,11 +23,11 @@
       "distribution": "store",
       "env": {
         "APP_VARIANT": "production",
-        "EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY": "pk_test_ZXhhY3QtZG9lLTYuY2xlcmsuYWNjb3VudHMuZGV2JA",
+        "EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY": "pk_live_Y2xlcmsudHVuaXNpc2thbWVnYXNlcnZpY2VzLnBwLnVhJA",
         "EXPO_PUBLIC_SANITY_PROJECT_ID": "ci4uj541",
         "EXPO_PUBLIC_SANITY_DATASET": "production",
-        "EXPO_PUBLIC_SANITY_TOKEN": "sknot3K7uesw9StbGCX2RApfCFnstUOPREYcwXfzrKfAtBlkg0Nflx3NWlJfERCg6LEFGsKe0a0lUubKyvvwmE6L9LHXWkVviP99lls84DduMu9tBSgPnm3KIRobbghGhWhTn9i44txQ15eKAhs3N42mcVGTRPTNIjb4ekaUXhnkcAqhZwgs",
         "EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY": "pk_live_51RBxpfC4Cy0OOwANyH44YXC4575IBb61dzwArC9MdhDmynSQTJ1gsLmfk8Az4SyhYiVjmyNZ3YOwHE1agKLGvajy00Py46dvKO",
+        "EXPO_PUBLIC_ONLINE_PAYMENTS_ENABLED": "false",
         "EXPO_PUBLIC_SERVER_URL": "https://tunisiska-services.vercel.app",
         "EXPO_PUBLIC_SUPPORT_WHATSAPP": "+46737778737",
         "EXPO_PUBLIC_SUPPORT_EMAIL": "haythemdh47@gmail.com",
@@ -52,6 +52,20 @@
     }
   },
   "submit": {
+    "internal-testing": {
+      "android": {
+        "serviceAccountKeyPath": "./google-service-account.json",
+        "track": "internal",
+        "releaseStatus": "completed",
+        "changesNotSentForReview": false
+      },
+      "ios": {
+        "appleId": "dourrdourr7@gmail.com",
+        "ascAppId": "6765942795",
+        "appleTeamId": "8436MWNDM3",
+        "groups": []
+      }
+    },
     "production": {
       "android": {
         "serviceAccountKeyPath": "./google-service-account.json",

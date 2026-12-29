@@ -1,6 +1,5 @@
 // lib/sanity.ts
 import { createClient, type ClientConfig } from "@sanity/client";
-import { Platform } from "react-native";
 import Constants from 'expo-constants';
 
 // Resolve Expo config (supports older Expo too)
@@ -13,7 +12,6 @@ const isDev = __DEV__;
 // Environment variable handling with proper fallbacks
 const projectId = process.env.EXPO_PUBLIC_SANITY_PROJECT_ID || "";
 const dataset = process.env.EXPO_PUBLIC_SANITY_DATASET || "";
-const token = process.env.EXPO_PUBLIC_SANITY_TOKEN || "";
 
 if (!projectId) {
   console.error("❌ Sanity project ID is missing. Set EXPO_PUBLIC_SANITY_PROJECT_ID or extra.sanity.projectId in app.config.js");
@@ -25,25 +23,46 @@ if (!dataset) {
   throw new Error('EXPO_PUBLIC_SANITY_DATASET is required');
 }
 
-if (!token) {
-  console.warn("⚠️ Sanity token not provided. Ensure your dataset allows public reads or fetch via a secure proxy.");
-}
-
 const SANITY_HOST = `https://${projectId}.api.sanity.io`;
 
 /**
- * Web reads and writes go through the API server's `/api/sanity` gateway.
+ * All platforms route Sanity traffic through the API server's `/api/sanity`
+ * gateway when a server URL is configured.
  *
- * A browser may only call `*.api.sanity.io` when the page's origin is in the
- * Sanity project's CORS allowlist. The deployed web build is not in it, so
- * calling Sanity directly failed with a CORS error and every screen stayed
- * empty. The gateway proxies the same paths server-side, where no CORS check
- * exists, and signs them with the project token.
+ * This has two security effects:
+ *   1. The Sanity write token never ships in the client bundle. The gateway
+ *      signs upstream requests with a server-only token.
+ *   2. Every mutation passes the server's Clerk JWT verification, ownership
+ *      checks and server-controlled-field rules before reaching Sanity.
  *
- * Native builds keep talking to Sanity directly: they are not subject to CORS.
+ * Public reads still work without a token. If no server URL is configured
+ * (for example local development without a backend), the client falls back to
+ * direct anonymous reads; mutations require the gateway.
  */
 const API_BASE = (process.env.EXPO_PUBLIC_SERVER_URL || "").replace(/\/$/, "");
-const useGateway = Platform.OS === "web" && API_BASE.length > 0;
+const useGateway = API_BASE.length > 0;
+
+let tokenGetter: (() => Promise<string | null>) | null = null;
+let cachedJwt: string | null = null;
+
+/** Registers Clerk `getToken` and keeps a fresh session JWT cached for gateway requests. */
+export function setSanityAuthTokenGetter(getter: (() => Promise<string | null>) | null) {
+  tokenGetter = getter;
+  if (!getter) {
+    cachedJwt = null;
+    return;
+  }
+  void getter().then((t) => { cachedJwt = t; }).catch(() => {});
+}
+
+export async function refreshSanityAuthToken() {
+  if (!tokenGetter) return;
+  try {
+    cachedJwt = await tokenGetter();
+  } catch {
+    // Public CMS reads still proceed without auth.
+  }
+}
 
 /**
  * Points the client's HTTP layer at the gateway instead of Sanity's host.
@@ -57,8 +76,16 @@ const gatewayRequestHandler: NonNullable<ClientConfig["_requestHandler"]> = (
   defaultRequester,
 ) => {
   if (request.url.startsWith(`${SANITY_HOST}/`)) {
+    if (!cachedJwt && tokenGetter) void refreshSanityAuthToken();
+    const extraHeaders: Record<string, string> = cachedJwt
+      ? { Authorization: `Bearer ${cachedJwt}` }
+      : {};
     return defaultRequester({
       ...request,
+      headers: {
+        ...(request.headers || {}),
+        ...extraHeaders,
+      },
       url: `${API_BASE}/api/sanity${request.url.slice(SANITY_HOST.length)}`,
     });
   }
@@ -69,8 +96,7 @@ const gatewayRequestHandler: NonNullable<ClientConfig["_requestHandler"]> = (
 console.log('🔧 Sanity Config:', {
   projectId: projectId ? '✅ Set' : '❌ Missing',
   dataset: dataset ? '✅ Set' : '❌ Missing',
-  token: token ? '✅ Set' : '❌ Missing',
-  transport: useGateway ? 'API gateway (/api/sanity)' : 'direct',
+  transport: useGateway ? 'API gateway (/api/sanity)' : 'direct (public reads only)',
   isDev,
   env: process.env.NODE_ENV
 });
@@ -78,10 +104,9 @@ console.log('🔧 Sanity Config:', {
 export const client = createClient({
   projectId,
   dataset,
-  // Use CDN in production (faster, anonymous reads if dataset is public). In dev, hit API directly for latest content.
-  useCdn: false, // Temporarily disabled for debugging
-  // The gateway injects the token, so the web client must not send it.
-  token: useGateway ? undefined : token,
+  useCdn: false,
+  // The server owns the write token. The client never receives it.
+  token: undefined,
   ...(useGateway ? { _requestHandler: gatewayRequestHandler } : {}),
   apiVersion: "2023-05-03",
   ignoreBrowserTokenWarning: true,

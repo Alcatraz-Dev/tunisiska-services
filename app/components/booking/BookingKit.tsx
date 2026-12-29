@@ -19,6 +19,7 @@ import ThemedText from "@/app/components/ui/ThemedText";
 import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, spacing } from "@/app/theme/spacing";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 
 /** Room left at the end of the scroll view for the sticky footer. */
 const FOOTER_CLEARANCE = 200;
@@ -447,6 +448,7 @@ export function PaymentMethodPicker({
   points,
   pointsUsed,
   onPointsChange,
+  requiredPoints,
   cashLabel = "Cash",
   cashHint,
   cardHint,
@@ -456,6 +458,8 @@ export function PaymentMethodPicker({
   points: number;
   pointsUsed: number;
   onPointsChange: (points: number) => void;
+  /** Full points needed for the current booking amount (points-only method). */
+  requiredPoints?: number;
   cashLabel?: string;
   cashHint?: string;
   cardHint?: string;
@@ -467,7 +471,30 @@ export function PaymentMethodPicker({
     setDraft(String(pointsUsed));
   }, [pointsUsed]);
 
-  const pointsBody = (
+  useEffect(() => {
+    if (!ONLINE_PAYMENTS_ENABLED && (value === "stripe" || value === "combined")) {
+      onChange("cash");
+    }
+  }, [value, onChange]);
+
+  const balanceNote = (
+    <ThemedText variant="footnote" tone="tertiary" style={{ marginTop: 6 }}>
+      {`You have ${points} points available`}
+    </ThemedText>
+  );
+
+  const pointsOnlyBody = (
+    <>
+      {requiredPoints !== undefined ? (
+        <ThemedText variant="caption" tone="secondary">
+          {`This booking costs ${requiredPoints} points (${requiredPoints / 10} SEK)`}
+        </ThemedText>
+      ) : null}
+      {balanceNote}
+    </>
+  );
+
+  const combinedBody = (
     <>
       <View
         style={{
@@ -509,9 +536,7 @@ export function PaymentMethodPicker({
           />
         </View>
       </View>
-      <ThemedText variant="footnote" tone="tertiary" style={{ marginTop: 6 }}>
-        {`You have ${points} points available`}
-      </ThemedText>
+      {balanceNote}
     </>
   );
 
@@ -524,13 +549,15 @@ export function PaymentMethodPicker({
         title={cashLabel}
         subtitle={cashHint}
       />
-      <BookingChoice
-        selected={value === "stripe"}
-        onPress={() => onChange("stripe")}
-        icon="card-outline"
-        title="Card payment (prepaid)"
-        subtitle={cardHint}
-      />
+      {ONLINE_PAYMENTS_ENABLED ? (
+        <BookingChoice
+          selected={value === "stripe"}
+          onPress={() => onChange("stripe")}
+          icon="card-outline"
+          title="Card payment (prepaid)"
+          subtitle={cardHint}
+        />
+      ) : null}
       <BookingChoice
         selected={value === "points"}
         onPress={() => onChange("points")}
@@ -538,17 +565,24 @@ export function PaymentMethodPicker({
         title="Points (prepaid)"
         trailing={`${points} points`}
       >
-        {value === "points" ? pointsBody : null}
+        {value === "points" ? pointsOnlyBody : null}
       </BookingChoice>
-      <BookingChoice
-        selected={value === "combined"}
-        onPress={() => onChange("combined")}
-        icon="layers-outline"
-        title="Combined (card + points)"
-        trailing={`${points} points`}
-      >
-        {value === "combined" ? pointsBody : null}
-      </BookingChoice>
+      {ONLINE_PAYMENTS_ENABLED ? (
+        <BookingChoice
+          selected={value === "combined"}
+          onPress={() => onChange("combined")}
+          icon="layers-outline"
+          title="Combined (card + points)"
+          trailing={`${points} points`}
+        >
+          {value === "combined" ? combinedBody : null}
+        </BookingChoice>
+      ) : null}
+      {!ONLINE_PAYMENTS_ENABLED ? (
+        <ThemedText variant="footnote" tone="tertiary" style={{ marginTop: 4 }}>
+          {ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE}
+        </ThemedText>
+      ) : null}
     </View>
   );
 }

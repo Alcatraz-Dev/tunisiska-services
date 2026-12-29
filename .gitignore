@@ -12,6 +12,7 @@ web-build/
 .env*
 .env*.production
 .env*.local
+!.env.example
 !.env.whatsapp.example
 /ios
 /android

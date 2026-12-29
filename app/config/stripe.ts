@@ -4,9 +4,9 @@
 import { getServerURL as getDynamicServerURL } from '../lib/getServerURL';
 
 export const STRIPE_CONFIG = {
-  // Use environment variables for Stripe keys (required for production)
+  // Only the publishable key may reach the client. The secret key lives on the
+  // server (STRIPE_SECRET_KEY) and is never bundled into the app.
   publishableKey: process.env.EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY!,
-  secretKey: process.env.EXPO_PUBLIC_STRIPE_SECRET_KEY!,
 
   // Merchant configuration
   merchantDisplayName: 'Tunisiska Mega Service',

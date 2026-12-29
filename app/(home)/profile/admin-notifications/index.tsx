@@ -30,6 +30,8 @@ import {
   NOTIFICATION_TYPE_CONFIGS,
 } from "@/app/types/notification";
 import { client } from "@/sanityClient";
+import { useAuth } from "@clerk/clerk-expo";
+import { getServerURL } from "@/app/config/stripe";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { useTranslationText } from "@/app/hooks/useTranslation";
 
@@ -62,19 +64,46 @@ const STATUS_CONFIG: Record<string, { label: string; tone: BadgeTone }> = {
  * made before it was installed must still be able to send videos, just without
  * a poster frame, instead of crashing on import.
  */
-async function createVideoPoster(videoUri: string): Promise<string | null> {
+/**
+ * Upload one admin-selected file through the authenticated server endpoint.
+ * The Sanity write token never reaches the client.
+ */
+async function uploadAdminMedia(
+  uri: string,
+  filename: string,
+  getToken: () => Promise<string | null>,
+): Promise<string> {
+  const response = await fetch(uri);
+  const blob = await response.blob();
+  const token = await getToken();
+  const baseUrl = getServerURL().replace(/\/$/, "");
+  const upload = await fetch(`${baseUrl}/api/admin/sanity-upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": blob.type || "application/octet-stream",
+      "x-file-name": filename,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: blob,
+  });
+  const payload = await upload.json().catch(() => ({}));
+  if (!upload.ok || !payload?.url) {
+    throw new Error(payload?.error || `Upload failed (${upload.status})`);
+  }
+  return payload.url as string;
+}
+
+async function createVideoPoster(
+  videoUri: string,
+  getToken: () => Promise<string | null>,
+): Promise<string | null> {
   try {
     const videoThumbnails = await import("expo-video-thumbnails");
     const frame = await videoThumbnails.getThumbnailAsync(videoUri, {
       time: 1000,
       quality: 0.7,
     });
-    const response = await fetch(frame.uri);
-    const blob = await response.blob();
-    const asset = await client.assets.upload("image", blob, {
-      filename: `poster-${Date.now()}.jpg`,
-    });
-    return asset.url;
+    return await uploadAdminMedia(frame.uri, `poster-${Date.now()}.jpg`, getToken);
   } catch (error) {
     console.warn("Could not create a video poster:", error);
     return null;
@@ -85,6 +114,7 @@ export default function AdminNotificationsScreen() {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
   const theme = useThemeColors();
+  const { getToken } = useAuth();
 
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
@@ -170,22 +200,19 @@ export default function AdminNotificationsScreen() {
         try {
           showAlert("Uploading…", "Please wait");
 
-          const response = await fetch(asset.uri);
-          const blob = await response.blob();
-
-          const assetDoc = await client.assets.upload(
-            mediaType === "image" ? "image" : "file",
-            blob,
-            { filename: asset.uri.split("/").pop() },
+          const uploadedUrl = await uploadAdminMedia(
+            asset.uri,
+            asset.uri.split("/").pop() || `upload-${Date.now()}`,
+            getToken,
           );
 
-          setImageUrl(assetDoc.url);
+          setImageUrl(uploadedUrl);
 
           // A tray notification cannot play a video. A still frame gives
           // Android a rich image and gives the app a thumbnail behind the play
           // button, so a video notification is recognisable at a glance.
           if (mediaType === "video") {
-            const poster = await createVideoPoster(asset.uri);
+            const poster = await createVideoPoster(asset.uri, getToken);
             if (poster) setPosterUrl(poster);
           }
 

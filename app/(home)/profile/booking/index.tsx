@@ -13,7 +13,8 @@ import { TaxiOrderService } from "@/app/services/taxiOrderService";
 import { MoveOrderService } from "@/app/services/moveOrderService";
 import { ShippingOrderService } from "@/app/services/shippingOrderService";
 import { ContainerShippingOrderService } from "@/app/services/containerShippingOrderService";
-import { useAuth } from "@clerk/clerk-expo";
+import { useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
 import { useThemeColors } from "@/app/theme";
 
 export default function BookingHistoryScreen() {
@@ -21,7 +22,8 @@ export default function BookingHistoryScreen() {
   const theme = useThemeColors();
   const isDark = resolvedTheme === "dark";
   const router = useRouter();
-  const { userId } = useAuth();
+  const { user } = useUser();
+  const userId = getCanonicalUserId(user);
 
   const [bookings, setBookings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);

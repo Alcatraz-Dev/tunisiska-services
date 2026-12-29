@@ -7,6 +7,7 @@ import {
   Share,
 } from 'react-native';
 import { useUser } from '@clerk/clerk-expo';
+import { getCanonicalUserId } from '@/app/utils/clerkUser';
 import { Ionicons } from '@expo/vector-icons';
 import AppIcon from '@/app/components/ui/AppIcon';
 import Animated, { FadeInDown, ZoomIn } from 'react-native-reanimated';
@@ -35,17 +36,19 @@ export default function OrderManager({ onBack }: OrderManagerProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [selectedOrder, setSelectedOrder] = useState<ServiceOrder | null>(null);
 
+  const canonicalId = getCanonicalUserId(user);
+
   useEffect(() => {
-    if (user?.id) {
+    if (canonicalId) {
       loadOrders();
     }
-  }, [user]);
+  }, [canonicalId]);
 
   const loadOrders = async () => {
     try {
-      if (!user?.id) return;
+      if (!canonicalId) return;
       
-      const userOrders = await OrderService.getUserOrders(user.id);
+      const userOrders = await OrderService.getUserOrders(canonicalId);
       setOrders(userOrders.sort((a, b) => 
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       ));

@@ -9,16 +9,19 @@ import {
   Platform,
 } from "react-native";
 import { WebView } from "react-native-webview";
+import { useAuth } from "@clerk/clerk-expo";
 import { AutoText } from "./ui/AutoText";
 import { showAlert } from "../utils/showAlert";
 import { useLanguage } from "../hooks/useLanguage";
 import { translateNow } from "../hooks/useTranslation";
+import { buildClerkAuthHeaders } from "../utils/clerkUser";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "../config/onlinePayments";
 
 interface PaymentStripeJSProps {
   amount: number;
   points?: number;
   isDark: boolean;
-  onPaymentSuccess?: (purchasedPoints: number, amountPaid: number) => void;
+  onPaymentSuccess?: (purchasedPoints: number, amountPaid: number, sessionId?: string) => void;
   disableAll?: boolean;
   setDisableAll?: (value: boolean) => void;
   customText?: string;
@@ -46,6 +49,8 @@ export default function PaymentStripeJS({
   const [loading, setLoading] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string>("");
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
+  const { getToken } = useAuth();
   const [internalDisableAll, setInternalDisableAll] = useState(false);
   const disableAll =
     externalDisableAll !== undefined ? externalDisableAll : internalDisableAll;
@@ -55,8 +60,16 @@ export default function PaymentStripeJS({
   const { language } = useLanguage();
   const t = (text: string) => translateNow(text, language);
 
+  if (!ONLINE_PAYMENTS_ENABLED) {
+    return null;
+  }
+
   const createCheckoutSession = async () => {
     try {
+      if (!ONLINE_PAYMENTS_ENABLED) {
+        showAlert(t("Online payments unavailable"), t(ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE));
+        return;
+      }
       setLoading(true);
 
       // Create checkout session on your server
@@ -73,11 +86,12 @@ export default function PaymentStripeJS({
       };
       console.log("🔍 [PAYMENT] Request body:", JSON.stringify(requestBody, null, 2));
 
+      const headers = await buildClerkAuthHeaders(getToken, {
+        "Content-Type": "application/json",
+      });
       const response = await fetch(`${serverUrl}/create-checkout-session`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers,
         body: JSON.stringify(requestBody),
       });
 
@@ -98,6 +112,7 @@ export default function PaymentStripeJS({
       }
 
       const data = await response.json();
+      if (data.sessionId) setActiveSessionId(data.sessionId);
 
       // For web platform, open in external browser instead of WebView
       if (Platform.OS === "web") {
@@ -148,7 +163,7 @@ export default function PaymentStripeJS({
       if (data.type === "PAYMENT_SUCCESS") {
         const earnedPoints = points || amount * 10;
         if (onPaymentSuccess) {
-          onPaymentSuccess(earnedPoints, amount);
+          onPaymentSuccess(earnedPoints, amount, data.sessionId || activeSessionId || undefined);
         }
         setShowModal(false);
         setCheckoutUrl("");
@@ -187,7 +202,9 @@ export default function PaymentStripeJS({
               // Detect our HTTP cancel/success endpoint pages
               if (url.includes('/payment-success') || url.includes('success?session_id')) {
                 const earnedPoints = points || amount * 10;
-                if (onPaymentSuccess) onPaymentSuccess(earnedPoints, amount);
+                const match = /[?&]session_id=([^&]+)/.exec(url);
+                const resolvedSessionId = match ? decodeURIComponent(match[1]) : activeSessionId || undefined;
+                if (onPaymentSuccess) onPaymentSuccess(earnedPoints, amount, resolvedSessionId);
                 setShowModal(false);
                 setCheckoutUrl("");
                 showAlert(

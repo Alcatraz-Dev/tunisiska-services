@@ -6,7 +6,8 @@ import { Ionicons } from "@expo/vector-icons";
 import AppIcon from "@/app/components/ui/AppIcon";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { pointsApi } from "@/app/services/pointsApi";
 
 import ThemedText from "@/app/components/ui/ThemedText";
 import ScreenHeader from "@/app/components/ui/ScreenHeader";
@@ -21,6 +22,7 @@ type WalletTransaction = { id: string; type: "earned" | "spent" | "withdrawn"; p
 
 export default function WalletScreen() {
   const { user } = useUser();
+  const { getToken } = useAuth();
   const theme = useThemeColors();
   const { resolvedTheme } = useTheme();
   const router = useRouter();
@@ -30,18 +32,16 @@ export default function WalletScreen() {
 
   const load = useCallback(async () => {
     if (!user) { setLoading(false); return; }
-    const metadata = user.unsafeMetadata as { points?: number; transactions?: WalletTransaction[] };
-    setTransactions(metadata.transactions ?? []);
     try {
-      const { client } = await import("@/sanityClient");
-      const balance = await client.fetch(`*[_type == "users" && clerkId == $clerkId][0].points`, { clerkId: user.id });
-      setPoints(typeof balance === "number" ? balance : metadata.points ?? 0);
-    } catch {
-      setPoints(metadata.points ?? 0);
+      const snapshot = await pointsApi.getWallet(getToken);
+      setPoints(snapshot.points);
+      setTransactions(snapshot.transactions ?? []);
+    } catch (error) {
+      console.warn("Could not load authoritative wallet:", error);
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [user, getToken]);
 
   useEffect(() => { load(); }, [load]);
 

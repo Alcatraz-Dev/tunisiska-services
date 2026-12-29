@@ -13,6 +13,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { registerForPushNotificationsAsync } from "../hooks/usePushNotifications";
 import { createNewUser } from "../hooks/useQuery";
 import { nativeNotifyAPI } from "../services/nativeNotifyApi";
+import { getCanonicalUserId } from "../utils/clerkUser";
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -45,25 +46,27 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
     try {
       if (!user) return;
 
+      const existingMeta = (user.unsafeMetadata ?? {}) as Record<string, unknown>;
+      const canonicalId = getCanonicalUserId(user) || userId;
       const updatedMetadata = {
-        ...user.publicMetadata,
-        membershipTier: "Standardmedlem",
-        shipmentsCompleted: 0,
-        ongoingShipments: 0,
-        points: 100,
-        defaultLanguage: "Svenska",
-        country: country || "Sverige",
-        referralCode: user?.id,
-        signUpMethod: "apple",
+        ...existingMeta,
+        membershipTier: existingMeta.membershipTier || "Standardmedlem",
+        shipmentsCompleted: existingMeta.shipmentsCompleted ?? 0,
+        ongoingShipments: existingMeta.ongoingShipments ?? 0,
+        points: typeof existingMeta.points === "number" ? existingMeta.points : 100,
+        defaultLanguage: existingMeta.defaultLanguage || "Svenska",
+        country: country || (existingMeta.country as string) || "Sverige",
+        referralCode: existingMeta.referralCode || canonicalId,
+        signUpMethod: existingMeta.signUpMethod || "apple",
         appleProfile: {
           givenName: firstName,
           familyName: lastName,
           email,
         },
-        address,
-        city,
-        postalCode,
-        phoneNumber,
+        ...(address !== undefined ? { address } : {}),
+        ...(city !== undefined ? { city } : {}),
+        ...(postalCode !== undefined ? { postalCode } : {}),
+        ...(phoneNumber !== undefined ? { phoneNumber } : {}),
       };
 
       await user.update({ unsafeMetadata: updatedMetadata });
@@ -122,11 +125,13 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
         }
 
         if (user && user?.emailAddresses[0]?.emailAddress) {
+          const canonicalId = getCanonicalUserId(user);
           const token = await registerForPushNotificationsAsync();
           const data = await createNewUser({
             name: user.firstName || "",
             email: user.emailAddresses[0]?.emailAddress || "",
-            clerkId: user.id,
+            clerkId: canonicalId,
+            clerkProdId: user.id,
             pushToken: token,
           });
           console.log(data);
@@ -136,10 +141,10 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
             const result = await nativeNotifyAPI.sendNotification({
               title: "Välkommen till Tunisiska Mega Service !",
               message: "Tack för att du registrerade dig! Utforska våra tjänster och börja boka.",
-              subID: user.id,
+              subID: canonicalId,
               pushData: {
                 type: "welcome",
-                userId: user.id,
+                userId: canonicalId,
                 timestamp: new Date().toISOString(),
               }
             });

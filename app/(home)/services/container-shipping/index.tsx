@@ -27,13 +27,25 @@ import PrimaryButton from "@/app/components/ui/PrimaryButton";
 import { Calendar } from "react-native-calendars";
 import { useTheme } from "../../../context/ThemeContext";
 import { useRouter } from "expo-router";
-import { useUser } from "@clerk/clerk-expo";
-import { getClerkProfileFields } from "@/app/utils/clerkUser";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { getClerkProfileFields, getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
+import { useWalletBalance } from "@/app/hooks/useWalletBalance";
+import {
+  clampCombinedPoints,
+  createBookingIdempotencyKey,
+  getBookingDisplayTotal,
+  getPointsUsedForPayment,
+  pointsForSek,
+  sekForPoints,
+} from "@/app/utils/bookingPoints";
+import { showPointsPaymentError } from "@/app/utils/pointsAlerts";
 import { AutoText } from "@/app/components/ui/AutoText";
 import Input from "@/app/components/ui/Input";
 import { showAlert } from "@/app/utils/showAlert";
 import { ContainerShippingOrderService } from "@/app/services/containerShippingOrderService";
 import PaymentStripeJS from "@/app/components/PaymentStripeJS";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 import CapacityCard from "@/app/components/trips/CapacityCard";
 import { useThemeColors } from "@/app/theme";
 import { shadows, spacing } from "@/app/theme/spacing";
@@ -68,6 +80,8 @@ export default function ShippingPage() {
   const isDark = resolvedTheme === "dark";
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
+  const canonicalId = getCanonicalUserId(user);
   const { language } = useLanguage();
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [availableTrips, setAvailableTrips] = useState<any[]>([]);
@@ -92,19 +106,22 @@ export default function ShippingPage() {
   >("cash");
   const [pointsToUse, setPointsToUse] = useState(0);
 
-  const [userPoints, setUserPoints] = useState(0);
+  const {
+    points: walletPoints,
+    setPoints: setWalletPoints,
+    refresh: refreshWallet,
+  } = useWalletBalance();
 
-  // Pre-fill user information from Clerk
+  // Pre-fill user information from Clerk; the wallet hook loads the
+  // authoritative server balance.
   useEffect(() => {
     if (user) {
       const { fullName, phoneNumber } = getClerkProfileFields(user);
       const emailAddress = user.primaryEmailAddress?.emailAddress || "";
-      const userPoints = (user.unsafeMetadata as any)?.points || 0;
 
       if (fullName && !customerName) setCustomerName(fullName);
       if (phoneNumber && !customerPhone) setCustomerPhone(phoneNumber);
       if (emailAddress && !customerEmail) setCustomerEmail(emailAddress);
-      setUserPoints(userPoints);
     }
   }, [user]);
 
@@ -172,19 +189,16 @@ export default function ShippingPage() {
   }, {});
 
   // 🔹 Calculate price
-  const calculateTotal = () => {
-    let total = containerSize === "20ft" ? 20000 : 35000;
+  const getBasePrice = () => (containerSize === "20ft" ? 20000 : 35000);
 
-    // Points discount
-    if (
-      (paymentMethod === "points" || paymentMethod === "combined") &&
-      pointsToUse > 0
-    ) {
-      const discount = pointsToUse / 10; // Convert points to SEK
-      total = Math.max(0, total - discount);
-    }
+  const calculateTotal = () =>
+    getBookingDisplayTotal(paymentMethod, getBasePrice(), pointsToUse);
 
-    return Math.round(total);
+  type PaymentResult = {
+    success: boolean;
+    pointsSpent?: number;
+    spendTransactionId?: string;
+    errorShown?: boolean;
   };
 
   const handleBooking = async () => {
@@ -199,61 +213,99 @@ export default function ShippingPage() {
       return showAlert("Error", "Please fill in all required fields");
     }
 
+    const baseAmount = getBasePrice();
     const totalCost = calculateTotal();
+    let paymentResult: PaymentResult = { success: true };
 
-    // Process payment first
-    const paymentSuccess = await processPayment(paymentMethod, totalCost);
-    if (!paymentSuccess) {
-      return;
-    }
-
-    // Create shipping order
-    const orderData = {
-      userId: user?.id || "",
-      customerInfo: {
-        name: customerName,
-        phone: customerPhone,
-        email: customerEmail,
-      },
-      route: selectedTrip.route,
-      pickupAddress:
-        selectedTrip.route
-          ?.split("_")[0]
-          ?.replace("stockholm", "Stockholm")
-          .replace("goteborg", "Göteborg")
-          .replace("malmo", "Malmö") ||
-        "Stockholm",
-      deliveryAddress:
-        selectedTrip.route?.split("_")[1]?.replace("tunis", "Tunis") || "Tunis",
-      scheduledDateTime: selectedTrip.departureTime,
-      packageDetails: {
-        size: containerSize as "20ft" | "40ft",
-        description: `Container ${containerSize}`,
-        value: 100000,
-      },
-      shippingSpeed: "standard" as const,
-      requiresSignature: true,
-      totalPrice: totalCost,
-      pointsUsed:
-        paymentMethod === "points" || paymentMethod === "combined"
-          ? pointsToUse
-          : 0,
-      paymentMethod,
-      notes: `Recipient: ${recipientName} (${recipientPhone})`,
+    const rollbackPoints = async () => {
+      if (!paymentResult.spendTransactionId || !paymentResult.pointsSpent) return true;
+      try {
+        const refundRes = await pointsApi.refundPoints(
+          getToken,
+          paymentResult.pointsSpent,
+          "Återbetalning efter misslyckad bokning",
+          {
+            idempotencyKey: createBookingIdempotencyKey("container_refund"),
+            originalTransactionId: paymentResult.spendTransactionId,
+          },
+        );
+        setWalletPoints(refundRes.points);
+        await refreshWallet();
+        return true;
+      } catch (refundError) {
+        console.error("Points rollback failed:", refundError);
+        await refreshWallet();
+        return false;
+      }
     };
 
-    const result = await ContainerShippingOrderService.createShippingOrder(orderData);
+    try {
+      // Process payment first
+      paymentResult = await processPayment(paymentMethod, baseAmount);
+      if (!paymentResult.success) {
+        return;
+      }
 
-    if (result.success) {
+      const pointsUsedForOrder =
+        paymentResult.pointsSpent ??
+        getPointsUsedForPayment(paymentMethod, baseAmount, pointsToUse);
+
+      // Create shipping order
+      const orderData = {
+        userId: canonicalId,
+        customerInfo: {
+          name: customerName,
+          phone: customerPhone,
+          email: customerEmail,
+        },
+        route: selectedTrip.route,
+        pickupAddress:
+          selectedTrip.route
+            ?.split("_")[0]
+            ?.replace("stockholm", "Stockholm")
+            .replace("goteborg", "Göteborg")
+            .replace("malmo", "Malmö") ||
+          "Stockholm",
+        deliveryAddress:
+          selectedTrip.route?.split("_")[1]?.replace("tunis", "Tunis") || "Tunis",
+        scheduledDateTime: selectedTrip.departureTime,
+        packageDetails: {
+          size: containerSize as "20ft" | "40ft",
+          description: `Container ${containerSize}`,
+          value: 100000,
+        },
+        shippingSpeed: "standard" as const,
+        requiresSignature: true,
+        totalPrice: totalCost,
+        pointsUsed: pointsUsedForOrder,
+        paymentMethod,
+        notes: `Recipient: ${recipientName} (${recipientPhone})`,
+      };
+
+      const result = await ContainerShippingOrderService.createShippingOrder(orderData);
+
+      if (result.success) {
+        showAlert(
+          "Booking confirmed",
+          `Your shipping order has been created! Order ID: ${result.order?._id?.substring(0, 8)}`
+        );
+        // Refresh schedules to update available capacity
+        await refreshSchedules();
+        router.back();
+      } else {
+        const refunded = await rollbackPoints();
+        showAlert(
+          "Error",
+          `Could not create booking: ${result.error || "Please try again."}${refunded ? "" : " Points refund is pending. Please contact support."}`
+        );
+      }
+    } catch (error: any) {
+      console.error("Booking error:", error);
+      const refunded = await rollbackPoints();
       showAlert(
-        "Booking confirmed",
-        `Your shipping order has been created! Order ID: ${result.order?._id?.substring(0, 8)}`
+        "Error",
+        `${error?.message || "Could not create booking"}${refunded ? "" : " Points refund is pending. Please contact support."}`
       );
-      // Refresh schedules to update available capacity
-      await refreshSchedules();
-      router.back();
-    } else {
-      showAlert("Error", "Could not create booking: " + result.error);
     }
   };
 
@@ -261,112 +313,123 @@ export default function ShippingPage() {
   const processPayment = async (
     method: string,
     amount: number
-  ): Promise<boolean> => {
+  ): Promise<PaymentResult> => {
     console.log(`Processing ${method} payment for ${amount} SEK`);
 
+    if (!ONLINE_PAYMENTS_ENABLED && (method === "stripe" || method === "combined")) {
+      showAlert("Online payments unavailable", ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE);
+      return { success: false, errorShown: true };
+    }
+
     if (method === "cash") {
-      return true;
+      return { success: true };
     }
 
     if (method === "points") {
       if (!user) {
         showAlert("Error", "You must be signed in");
-        return false;
+        return { success: false, errorShown: true };
       }
 
-      const pointsNeeded = amount * 10;
-      const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-      if (currentPoints < pointsNeeded) {
-        showAlert(
-          "Not enough points",
-          `You have ${currentPoints} points but need ${pointsNeeded} points for this payment.`
-        );
-        return false;
-      }
-
+      const pointsNeeded = pointsForSek(amount);
+      const idempotencyKey = createBookingIdempotencyKey("container_spend");
       try {
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsNeeded,
-          },
-        });
-        setUserPoints(currentPoints - pointsNeeded);
-        console.log(
-          `Points payment successful: ${pointsNeeded} points deducted`
+        const spendRes = await pointsApi.spendPoints(
+          getToken,
+          pointsNeeded,
+          "Containerfrakt med poäng",
+          { idempotencyKey, amountSek: amount, mode: "full" },
         );
-        return true;
+        setWalletPoints(spendRes.points);
+        await user.reload().catch(() => {});
+        return {
+          success: true,
+          pointsSpent: pointsNeeded,
+          spendTransactionId: spendRes.transaction.id,
+        };
       } catch (error) {
         console.error("Points payment failed:", error);
-        return false;
+        const shown = showPointsPaymentError(error, language, pointsNeeded);
+        await refreshWallet();
+        if (!shown) {
+          showAlert("Payment failed", "Payment could not be completed. Please try again.");
+        }
+        return { success: false, errorShown: true };
       }
     }
 
     if (method === "combined") {
       if (!user) {
         showAlert("Error", "You must be signed in");
-        return false;
+        return { success: false, errorShown: true };
       }
 
-      const maxPointsValue = Math.min(amount * 0.5, 100);
-      const pointsToUseValue = Math.min(maxPointsValue * 10, userPoints);
-      const pointsValue = pointsToUseValue / 10;
-      const remainingAmount = amount - pointsValue;
-
-      const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-      if (currentPoints < pointsToUseValue) {
-        showAlert(
-          "Not enough points",
-          `You have ${currentPoints} points but need ${pointsToUseValue} points for this combined payment.`
-        );
-        return false;
+      const combinedPoints = clampCombinedPoints(pointsToUse, amount, walletPoints);
+      if (combinedPoints <= 0) {
+        showAlert("Error", "Enter the points you want to use for this payment.");
+        return { success: false, errorShown: true };
       }
+      const pointsValue = sekForPoints(combinedPoints);
+      const remainingAmount = Math.max(0, amount - pointsValue);
+      const idempotencyKey = createBookingIdempotencyKey("container_combined_spend");
 
       try {
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsToUseValue,
-          },
-        });
-        setUserPoints(currentPoints - pointsToUseValue);
+        const spendRes = await pointsApi.spendPoints(
+          getToken,
+          combinedPoints,
+          "Containerfrakt (delbetalning med poäng)",
+          { idempotencyKey, amountSek: amount, mode: "partial" },
+        );
+        setWalletPoints(spendRes.points);
 
         if (remainingAmount > 0) {
-          const stripeSuccess = await processPayment("stripe", remainingAmount);
-          if (!stripeSuccess) {
-            // Refund points if Stripe fails
-            await user.update({
-              unsafeMetadata: {
-                ...user.unsafeMetadata,
-                points:
-                  ((user.unsafeMetadata as any)?.points || 0) +
-                  pointsToUseValue,
-              },
-            });
-            return false;
+          const stripeResult = await processPayment("stripe", remainingAmount);
+          if (!stripeResult.success) {
+            const refundRes = await pointsApi
+              .refundPoints(
+                getToken,
+                combinedPoints,
+                "Återbetalning efter avbruten Stripe-betalning",
+                {
+                  idempotencyKey: createBookingIdempotencyKey("container_combined_refund"),
+                  originalTransactionId: spendRes.transaction.id,
+                },
+              )
+              .catch(() => null);
+            if (refundRes) setWalletPoints(refundRes.points);
+            await refreshWallet();
+            return { success: false, errorShown: true };
           }
         }
 
-        return true;
+        await user.reload().catch(() => {});
+        return {
+          success: true,
+          pointsSpent: combinedPoints,
+          spendTransactionId: spendRes.transaction.id,
+        };
       } catch (error) {
         console.error("Combined payment failed:", error);
-        return false;
+        const shown = showPointsPaymentError(error, language, combinedPoints);
+        await refreshWallet();
+        if (!shown) {
+          showAlert("Payment failed", "Payment could not be completed. Please try again.");
+        }
+        return { success: false, errorShown: true };
       }
     }
 
     if (method === "stripe") {
       if (Platform.OS === "web") {
         console.log("Stripe payment not available on web");
-        return false;
+        return { success: false, errorShown: true };
       }
       // Stripe removed - simulate payment success for native
       console.log("Stripe payment simulated for amount:", amount);
-      return true;
+      return { success: true };
     }
 
-    return false;
+    return { success: false, errorShown: true };
   };
 
   return (
@@ -524,9 +587,10 @@ export default function ShippingPage() {
                   <PaymentMethodPicker
                     value={paymentMethod}
                     onChange={setPaymentMethod}
-                    points={userPoints}
+                    points={walletPoints}
                     pointsUsed={pointsToUse}
-                    onPointsChange={(value: number) => setPointsToUse(value)}
+                    onPointsChange={(value: number) => setPointsToUse(clampCombinedPoints(value, getBasePrice(), walletPoints))}
+                    requiredPoints={pointsForSek(getBasePrice())}
                     cashLabel="Cash on delivery"
                     cashHint="Pay when your container is delivered"
                     cardHint="Pay securely by card now"

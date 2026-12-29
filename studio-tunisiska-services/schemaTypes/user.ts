@@ -11,8 +11,69 @@ export default defineType({
       type: 'string',
     }),
     defineField({
+      name: 'clerkProdId',
+      title: 'Clerk Production ID',
+      type: 'string',
+      readOnly: true,
+      description: 'Populated when migrating or linking a Production Clerk account whose canonical ID is in external_id.',
+    }),
+    defineField({
+      name: 'name',
+      title: 'Name',
+      type: 'string',
+    }),
+    defineField({
+      name: 'userName',
+      title: 'User Name',
+      type: 'string',
+    }),
+    defineField({
+      name: 'phone',
+      title: 'Phone',
+      type: 'string',
+    }),
+    defineField({
       name: 'email',
       title: 'Email',
+      type: 'string',
+    }),
+    defineField({
+      name: 'referralCode',
+      title: 'Referral Code',
+      type: 'string',
+    }),
+    defineField({
+      name: 'referralBy',
+      title: 'Referred By Code',
+      type: 'string',
+    }),
+    defineField({
+      name: 'referrals',
+      title: 'Referrals',
+      type: 'array',
+      of: [
+        {
+          type: 'object',
+          fields: [
+            defineField({ name: 'id', title: 'ID', type: 'string' }),
+            defineField({ name: 'clerkId', title: 'Clerk ID', type: 'string' }),
+            defineField({ name: 'name', title: 'Name', type: 'string' }),
+            defineField({ name: 'joinedAt', title: 'Joined At', type: 'datetime' }),
+            defineField({ name: 'status', title: 'Status', type: 'string' }),
+            defineField({ name: 'pointsEarned', title: 'Points Earned', type: 'number' }),
+          ],
+        },
+      ],
+    }),
+    defineField({
+      name: 'streak',
+      title: 'Daily Reward Streak',
+      type: 'number',
+      initialValue: 0,
+    }),
+    defineField({
+      name: 'lastRewardDate',
+      title: 'Last Daily Reward Date',
       type: 'string',
     }),
     defineField({
