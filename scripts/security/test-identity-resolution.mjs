@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import {
   CanonicalProfileError,
+  canUseSelfServiceRecovery,
   ensureSanityUserDoc,
   getSanityUserDocs,
   getVerifiedPrimaryEmail,
@@ -469,6 +470,19 @@ const run = async () => {
     const docs = await getSanityUserDocs(sanity, "user_dev");
     assert.equal(docs.length, 1);
     assert.equal(docs[0]._id, "canonical");
+  });
+
+  await checkAsync("self-service recovery is allowed only for unresolved legacy identities", async () => {
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "recovery_required" }), true);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "owner_assisted_required" }), true);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "new_user" }), true);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "unknown" }), true);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "linked", linkedViaIdentityLink: true }), false);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "linked" }), false);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "linked_prod_id" }), false);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "linked_verified_email" }), false);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "imported_external_id" }), false);
+    assert.equal(canUseSelfServiceRecovery({ identityStatus: "new_relay_confirmed" }), false);
   });
 
   console.log(`${passed}/${passed} checks passed`);

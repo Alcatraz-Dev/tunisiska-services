@@ -31,6 +31,34 @@ import {
 
 type StatusPhase = "idle" | "loading" | "success" | "error";
 
+// Cold starts can briefly return no Clerk token while the cached session is
+// restored. Retry these transient failures before showing an error state.
+const STATUS_RETRY_DELAYS_MS = [300, 800, 1800, 3500];
+
+// In-memory only. A revisit shows the last known status immediately while the
+// fresh status request runs silently in the background.
+const recoveryStatusCache = new Map<string, RecoveryStatus>();
+
+function sleep(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableRecoveryError(error: unknown) {
+  const apiError = error as RecoveryApiError;
+  if (
+    apiError?.code === "unauthenticated" ||
+    apiError?.code === "network" ||
+    apiError?.code === "timeout"
+  ) {
+    return true;
+  }
+  const status = apiError?.status;
+  return (
+    typeof status === "number" &&
+    (status === 401 || status === 408 || status === 425 || status === 429 || status >= 500)
+  );
+}
+
 export default function AccountRecoveryScreen() {
   const router = useRouter();
   const { resolvedTheme } = useTheme();
@@ -40,16 +68,27 @@ export default function AccountRecoveryScreen() {
   languageRef.current = language;
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
+  const userId = user?.id ?? null;
+  // Treat undefined as still loading, never as signed out: on a physical
+  // iPhone Clerk can report isLoaded before isSignedIn settles.
+  const authPending = !isLoaded || isSignedIn === undefined;
 
   // Keep the changing Clerk function in a ref so it never re-triggers effects.
   const getTokenRef = useRef(getToken);
   getTokenRef.current = getToken;
+  const userIdRef = useRef<string | null>(userId);
+  userIdRef.current = userId;
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
-  const statusRef = useRef<RecoveryStatus | null>(null);
+  const initialCachedStatus = userId ? recoveryStatusCache.get(userId) ?? null : null;
+  const statusRef = useRef<RecoveryStatus | null>(initialCachedStatus);
+  const statusOwnerRef = useRef<string | null>(initialCachedStatus ? userId : null);
+  const previousUserIdRef = useRef<string | null | undefined>(undefined);
 
-  const [status, setStatus] = useState<RecoveryStatus | null>(null);
-  const [statusPhase, setStatusPhase] = useState<StatusPhase>("idle");
+  const [status, setStatus] = useState<RecoveryStatus | null>(initialCachedStatus);
+  const [statusPhase, setStatusPhase] = useState<StatusPhase>(
+    initialCachedStatus ? "success" : "idle",
+  );
   const [statusError, setStatusError] = useState("");
   const [busy, setBusy] = useState(false);
   const [issuedCode, setIssuedCode] = useState("");
@@ -62,9 +101,10 @@ export default function AccountRecoveryScreen() {
   const tr = useCallback((text: string) => translateNow(text, languageRef.current), []);
 
   const loadStatus = useCallback(async () => {
-    if (!isLoaded) return;
-    if (!isSignedIn) {
+    if (!isLoaded || isSignedIn === undefined) return;
+    if (isSignedIn !== true) {
       statusRef.current = null;
+      statusOwnerRef.current = null;
       setStatus(null);
       setStatusPhase("success");
       setStatusError("");
@@ -78,21 +118,35 @@ export default function AccountRecoveryScreen() {
     setStatusError("");
 
     const work = (async () => {
-      try {
-        const next = await getRecoveryStatus(() => getTokenRef.current());
+      const maxAttempts = STATUS_RETRY_DELAYS_MS.length + 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (attempt > 0) await sleep(STATUS_RETRY_DELAYS_MS[attempt - 1]);
         if (!mountedRef.current) return;
-        statusRef.current = next;
-        setStatus(next);
-        setStatusPhase("success");
-        setStatusError("");
-      } catch (error) {
-        if (!mountedRef.current) return;
-        const apiError = error as RecoveryApiError;
-        setStatusError(apiError?.message || tr("Could not load recovery status."));
-        setStatusPhase("error");
-        // Keep any previously loaded status visible; show the error state only
-        // when there is nothing reliable to display.
-        if (!statusRef.current) setStatus(null);
+        try {
+          const next = await getRecoveryStatus(() => getTokenRef.current());
+          if (!mountedRef.current) return;
+          statusRef.current = next;
+          statusOwnerRef.current = userIdRef.current;
+          if (userIdRef.current) recoveryStatusCache.set(userIdRef.current, next);
+          setStatus(next);
+          setStatusPhase("success");
+          setStatusError("");
+          return;
+        } catch (error) {
+          if (!mountedRef.current) return;
+          if (isRetryableRecoveryError(error) && attempt < maxAttempts - 1) continue;
+          // Keep any previously loaded status visible. A background refresh
+          // error must not replace the content or add an extra card.
+          if (statusRef.current) {
+            setStatusPhase("success");
+            return;
+          }
+          const apiError = error as RecoveryApiError;
+          setStatusError(apiError?.message || tr("Could not load recovery status."));
+          setStatusPhase("error");
+          setStatus(null);
+          return;
+        }
       }
     })();
 
@@ -111,26 +165,40 @@ export default function AccountRecoveryScreen() {
     };
   }, []);
 
+  // Reset to the cached status for this account when the signed-in identity
+  // changes, so another account's data is never shown.
   useEffect(() => {
-    if (isLoaded) void loadStatus();
-  }, [isLoaded, isSignedIn, loadStatus]);
+    if (previousUserIdRef.current === userId) return;
+    previousUserIdRef.current = userId;
+    if (statusRef.current && statusOwnerRef.current === userId) return;
+    const cached = userId ? recoveryStatusCache.get(userId) ?? null : null;
+    statusOwnerRef.current = cached ? userId : null;
+    statusRef.current = cached;
+    setStatus(cached);
+    setStatusPhase(cached ? "success" : "idle");
+    setStatusError("");
+  }, [userId]);
+
+  useEffect(() => {
+    if (!authPending) void loadStatus();
+  }, [authPending, isLoaded, isSignedIn, loadStatus]);
 
   // Refresh once per screen visit without creating a render loop.
   useFocusEffect(
     useCallback(() => {
-      if (isLoaded && isSignedIn) void loadStatus();
+      if (!authPending) void loadStatus();
       return undefined;
-    }, [isLoaded, isSignedIn, loadStatus]),
+    }, [authPending, loadStatus]),
   );
 
   // Refresh when the app returns from background (for example after browser
   // verification) and dedupe with any active request.
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active" && isLoaded && isSignedIn) void loadStatus();
+      if (nextState === "active" && !authPending) void loadStatus();
     });
     return () => subscription.remove();
-  }, [isLoaded, isSignedIn, loadStatus]);
+  }, [authPending, loadStatus]);
 
   const finishLinked = useCallback(async () => {
     try {
@@ -251,7 +319,7 @@ export default function AccountRecoveryScreen() {
     await showAlert(tr("Copied"), tr("Store this code securely. It will not be shown again."));
   };
 
-  if (!isLoaded) {
+  if (authPending) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: theme.canvas, alignItems: "center", justifyContent: "center" }}>
         <ActivityIndicator color={theme.primary} />
@@ -279,7 +347,7 @@ export default function AccountRecoveryScreen() {
       <ScrollView
         contentContainerStyle={{ paddingHorizontal: spacing.gutter, paddingBottom: 48, gap: spacing.lg }}
       >
-        {!isSignedIn ? (
+        {isSignedIn !== true ? (
           <View style={cardStyle}>
             <ThemedText variant="headline">{tr("Sign in first")}</ThemedText>
             <ThemedText variant="bodySm" tone="secondary">
@@ -350,6 +418,19 @@ export default function AccountRecoveryScreen() {
                 </PressableScale>
               </View>
             ) : null}
+          </View>
+        ) : status?.identityStatus === "owner_assisted_required" ? (
+          <View style={cardStyle}>
+            <ThemedText variant="headline">{tr("Owner-assisted recovery needed")}</ThemedText>
+            <ThemedText variant="bodySm" tone="secondary">
+              {tr(
+                "We could not safely match this sign-in to your existing account. Contact support to recover your account.",
+              )}
+            </ThemedText>
+            <PrimaryButton
+              label={tr("Contact support")}
+              onPress={() => router.push("/(home)/profile/help-support" as any)}
+            />
           </View>
         ) : status?.instance === "production" ? (
           <>

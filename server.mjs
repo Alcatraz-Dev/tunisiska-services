@@ -14,6 +14,7 @@ import {
   SANITY_PUBLIC_READ_TYPES,
 } from "./sanityReadPolicy.mjs";
 import {
+  canUseSelfServiceRecovery,
   ensureSanityUserDoc,
   getSanityUserDocs,
   getVerifiedPrimaryEmail,
@@ -181,13 +182,28 @@ function clerkCacheKey(instanceId, userId) {
   return `${instanceId}:${userId}`;
 }
 
+async function getUserWithRetry(clerkClient, userId) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await clerkClient.users.getUser(userId);
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError;
+}
+
 async function getCachedClerkUser(clerkClient, userId, instanceId) {
   const key = clerkCacheKey(instanceId, userId);
   const cached = clerkUserCache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.user;
   }
-  const user = await clerkClient.users.getUser(userId);
+  const user = await getUserWithRetry(clerkClient, userId);
   clerkUserCache.set(key, { user, expiresAt: Date.now() + CLERK_USER_CACHE_TTL_MS });
   return user;
 }
@@ -330,7 +346,15 @@ async function resolveAuthContext(req) {
   if (!clerkClient) {
     throw new Error(`Clerk Backend API client is not configured for ${instance.id}`);
   }
-  const clerkUser = await getCachedClerkUser(clerkClient, clerkUserId, instance.id).catch(() => null);
+  let clerkUser = null;
+  try {
+    clerkUser = await getCachedClerkUser(clerkClient, clerkUserId, instance.id);
+  } catch (error) {
+    const upstream = new Error("Authentication service is temporarily unavailable");
+    upstream.code = "auth_upstream_unavailable";
+    upstream.cause = error;
+    throw upstream;
+  }
   if (!clerkUser) return null;
 
   const client = sanityWriteClient();
@@ -399,6 +423,12 @@ async function requireAuth(req, res, next) {
   } catch (error) {
     if (String(error?.code || "").startsWith("canonical_profile_")) {
       return res.status(error.statusCode || 409).json({ error: error.message, code: error.code });
+    }
+    if (error?.code === "auth_upstream_unavailable") {
+      return res.status(503).json({
+        error: "Authentication service is temporarily unavailable",
+        code: "auth_upstream_unavailable",
+      });
     }
     return res.status(401).json({ error: "Invalid or expired session token", details: error?.message });
   }
@@ -1359,7 +1389,12 @@ app.post("/api/recovery/code/claim", requireAuth, async (req, res) => {
     }
 
     const productionClerkUserId = req.auth.clerkUserId;
-    if (req.auth.linkedViaIdentityLink) {
+    if (
+      !canUseSelfServiceRecovery({
+        identityStatus: req.auth.identityStatus,
+        linkedViaIdentityLink: req.auth.linkedViaIdentityLink,
+      })
+    ) {
       return res.status(409).json({ error: "This account is already linked to an existing account" });
     }
     if (isProtectedRecoveryIdentity({ productionClerkUserId })) {
@@ -1453,12 +1488,18 @@ app.get("/api/recovery/status", requireAuth, async (req, res) => {
         req.auth.canonicalUserId,
       );
     }
+    const identityStatus = req.auth.identityStatus || "unknown";
     return res.json({
       success: true,
       instance: req.auth.instanceId,
       clerkUserId: req.auth.clerkUserId,
       canonicalUserId: req.auth.canonicalUserId,
       linked: req.auth.linkedViaIdentityLink === true,
+      identityStatus,
+      recoveryAvailable: canUseSelfServiceRecovery({
+        identityStatus,
+        linkedViaIdentityLink: req.auth.linkedViaIdentityLink,
+      }),
     });
   } catch (error) {
     console.error("❌ [RECOVERY] Status error:", error?.message || error);
@@ -1471,7 +1512,12 @@ app.post("/api/recovery/legacy/start", requireAuth, async (req, res) => {
     if (req.auth.instanceId !== "production") {
       return res.status(400).json({ error: "Sign in with your Production account first" });
     }
-    if (req.auth.linkedViaIdentityLink) {
+    if (
+      !canUseSelfServiceRecovery({
+        identityStatus: req.auth.identityStatus,
+        linkedViaIdentityLink: req.auth.linkedViaIdentityLink,
+      })
+    ) {
       return res.status(409).json({ error: "This account is already linked to an existing account" });
     }
     const productionClerkUserId = req.auth.clerkUserId;
@@ -1667,7 +1713,12 @@ app.post("/api/recovery/legacy/complete", requireAuth, async (req, res) => {
     if (req.auth.instanceId !== "production") {
       return res.status(400).json({ error: "Sign in with your Production account first" });
     }
-    if (req.auth.linkedViaIdentityLink) {
+    if (
+      !canUseSelfServiceRecovery({
+        identityStatus: req.auth.identityStatus,
+        linkedViaIdentityLink: req.auth.linkedViaIdentityLink,
+      })
+    ) {
       return res.status(409).json({ error: "This account is already linked to an existing account" });
     }
     const completionToken =
@@ -2386,6 +2437,15 @@ app.post("/api/wallet/refund", requireAuth, async (req, res) => {
     if (!Number.isInteger(pointsToRefund) || pointsToRefund <= 0 || pointsToRefund > 100000) {
       return res.status(400).json({ error: "Invalid refund amount" });
     }
+    // Refunds are a privileged point-credit operation. A non-admin must tie
+    // the refund to a real spent transaction in their own wallet, so callers
+    // cannot mint points by omitting the original transaction.
+    if (!originalTransactionId && req.auth.isAdmin !== true) {
+      return res.status(403).json({
+        error: "Refunds require the original points transaction",
+        code: "ORIGINAL_TRANSACTION_REQUIRED",
+      });
+    }
 
     const idempotencyKey = keyResult.key;
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -2906,11 +2966,17 @@ app.post("/api/update-user-points", requireAuth, async (req, res) => {
 
     const callerCanonical = req.auth.canonicalUserId;
     if (!req.auth.isAdmin) {
+      const targetIsSelf = userId === callerCanonical || userId === req.auth.clerkUserId;
+      // Ordinary users may only deduct their own points. Any other target,
+      // and any positive credit, requires the server-verified admin role.
+      if (!targetIsSelf) {
+        return res.status(403).json({ error: "Administrator access required to adjust another user's points" });
+      }
       if (senderId && senderId !== callerCanonical && senderId !== req.auth.clerkUserId) {
         return res.status(403).json({ error: "Cannot deduct points on behalf of another user" });
       }
-      if (!senderId && userId !== callerCanonical && userId !== req.auth.clerkUserId) {
-        return res.status(403).json({ error: "Administrator access required to adjust another user's points" });
+      if (pointsToAdd > 0) {
+        return res.status(403).json({ error: "Administrator access required to add points" });
       }
     }
 

@@ -258,6 +258,23 @@ export async function resolveCanonicalForClerkUser({
   };
 }
 
+// Identities that already resolve to one existing or confirmed profile. They
+// must not run self-service legacy recovery again.
+const RESOLVED_IDENTITY_STATUSES = new Set([
+  "linked",
+  "linked_prod_id",
+  "linked_verified_email",
+  "imported_external_id",
+  "new_relay_confirmed",
+]);
+
+export function canUseSelfServiceRecovery({ identityStatus, linkedViaIdentityLink } = {}) {
+  if (linkedViaIdentityLink === true) return false;
+  const status = typeof identityStatus === "string" ? identityStatus.trim() : "";
+  if (!status || status === "unknown") return true;
+  return !RESOLVED_IDENTITY_STATUSES.has(status);
+}
+
 function assertCanonicalProfileDoc(doc, canonicalUserId, canonicalDocId) {
   if (!doc) {
     throw new CanonicalProfileError(

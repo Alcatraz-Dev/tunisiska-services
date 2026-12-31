@@ -10,7 +10,7 @@ export const Structure = (S: any) =>
       S.listItem()
         .title(' Users')
         .icon(FaUsers)
-        .child(S.documentList().title('All Users').filter('_type == "user"')),
+        .child(S.documentList().title('All Users').filter('_type in ["users", "user"]')),
 
       S.listItem()
         .title(' Friend Requests')

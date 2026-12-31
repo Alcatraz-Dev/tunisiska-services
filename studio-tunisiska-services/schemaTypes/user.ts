@@ -9,6 +9,8 @@ export default defineType({
       name: 'clerkId',
       title: 'Clerk ID',
       type: 'string',
+      readOnly: true,
+      description: 'Canonical Clerk identity ID. Managed by the backend; edit only through approved server operations.',
     }),
     defineField({
       name: 'clerkProdId',
@@ -16,6 +18,34 @@ export default defineType({
       type: 'string',
       readOnly: true,
       description: 'Populated when migrating or linking a Production Clerk account whose canonical ID is in external_id.',
+    }),
+    defineField({
+      name: 'recoveryPlaceholder',
+      title: 'Recovery Placeholder',
+      type: 'boolean',
+      readOnly: true,
+      description: 'Marks a duplicate Production document that was linked to a canonical profile during account recovery.',
+    }),
+    defineField({
+      name: 'linkedToCanonicalId',
+      title: 'Linked To Canonical ID',
+      type: 'string',
+      readOnly: true,
+      description: 'Canonical Clerk ID that this placeholder document is linked to.',
+    }),
+    defineField({
+      name: 'linkedAt',
+      title: 'Linked At',
+      type: 'datetime',
+      readOnly: true,
+      description: 'When this document was linked to its canonical profile.',
+    }),
+    defineField({
+      name: 'relayNewConfirmed',
+      title: 'New Relay Account Confirmed',
+      type: 'boolean',
+      readOnly: true,
+      description: 'Set when a user explicitly confirms a new Apple Hide My Email account.',
     }),
     defineField({
       name: 'name',

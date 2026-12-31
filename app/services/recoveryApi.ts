@@ -68,6 +68,8 @@ export type RecoveryStatus = {
   clerkUserId: string;
   canonicalUserId: string;
   linked: boolean;
+  identityStatus?: string;
+  recoveryAvailable?: boolean;
 };
 
 export async function getRecoveryStatus(getToken: GetTokenFn) {
