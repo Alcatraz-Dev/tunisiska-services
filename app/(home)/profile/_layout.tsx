@@ -17,6 +17,7 @@ const ADMIN_ROUTES = new Set([
   "admin-announcements",
   "admin-whatsapp",
   "admin-support",
+  "admin-help-support",
 ]);
 
 export default function ProfileLayout() {

@@ -14,7 +14,10 @@ function getApiBaseUrl(): string {
  * session token and the operation is idempotent, so this is safe to call after
  * email registration and on app start for every signed-in user.
  */
-export async function ensureServerUserProfile(getToken: GetTokenFn) {
+export async function ensureServerUserProfile(
+  getToken: GetTokenFn,
+  options?: { newRelayAccount?: boolean },
+) {
   const baseUrl = getApiBaseUrl();
   if (!baseUrl) {
     console.warn("Profile bootstrap skipped: no server URL configured");
@@ -31,11 +34,17 @@ export async function ensureServerUserProfile(getToken: GetTokenFn) {
   const response = await fetch(`${baseUrl}/api/users/ensure`, {
     method: "POST",
     headers,
-    body: "{}",
+    body: JSON.stringify(options?.newRelayAccount ? { newRelayAccount: true } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(payload?.error || `Profile bootstrap failed (${response.status})`);
+    const error = new Error(payload?.error || `Profile bootstrap failed (${response.status})`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    error.status = response.status;
+    error.code = payload?.code;
+    throw error;
   }
   return payload;
 }

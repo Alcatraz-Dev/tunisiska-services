@@ -13,6 +13,13 @@ import {
   validateSanityReadResult,
   SANITY_PUBLIC_READ_TYPES,
 } from "./sanityReadPolicy.mjs";
+import {
+  ensureSanityUserDoc,
+  getSanityUserDocs,
+  getVerifiedPrimaryEmail,
+  isAdminFromUserDocs,
+  resolveCanonicalForClerkUser as resolveCanonicalIdentity,
+} from "./identityResolution.mjs";
 
 dotenv.config();
 
@@ -202,6 +209,32 @@ async function resolveClerkUserByAnyId(clerkClient, anyId, instanceId) {
   }
 }
 
+async function verifyLegacyDevEmailOwnership(canonicalId, verifiedEmail) {
+  if (!canonicalId || !verifiedEmail) return false;
+  const devInstance = authInstanceConfigs.get("development");
+  if (!devInstance?.client) return false;
+  try {
+    const devUser = await resolveClerkUserByAnyId(devInstance.client, canonicalId, "development");
+    if (!devUser || devUser.id !== canonicalId) return false;
+    const devEmail = getVerifiedPrimaryEmail(devUser);
+    return Boolean(devEmail) && devEmail === String(verifiedEmail).trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCanonicalForClerkUser(client, instanceId, clerkUser, fallbackUserId) {
+  return resolveCanonicalIdentity({
+    client,
+    instanceId,
+    clerkUser,
+    fallbackUserId,
+    getIdentityLink,
+    isProtectedRecoveryIdentity,
+    verifyLegacyDevEmailOwnership,
+  });
+}
+
 function safeDocIdPart(value) {
   return String(value || "").replace(/[^a-zA-Z0-9_-]/g, "_");
 }
@@ -218,28 +251,9 @@ async function getIdentityLink(client, instanceId, clerkUserId) {
   if (!client || !instanceId || !clerkUserId) return null;
   const id = authIdentityDocId(instanceId, clerkUserId);
   return client.fetch(
-    `*[_id == $id][0]{_id, _type, instance, clerkUserId, canonicalId, method, linkedAt}`,
+    `*[_id == $id][0]{_id, _type, instance, clerkUserId, canonicalId, canonicalDocId, method, linkedAt}`,
     { id },
   );
-}
-
-async function resolveCanonicalForClerkUser(client, instanceId, clerkUser, fallbackUserId) {
-  const clerkUserId = clerkUser?.id || fallbackUserId || "";
-  const link = await getIdentityLink(client, instanceId, clerkUserId);
-  const linkedCanonical =
-    typeof link?.canonicalId === "string" && link.canonicalId.trim() ? link.canonicalId.trim() : "";
-  if (linkedCanonical) {
-    return { canonicalUserId: linkedCanonical, link, linkedViaIdentityLink: true };
-  }
-  const externalId =
-    typeof clerkUser?.externalId === "string" && clerkUser.externalId.trim()
-      ? clerkUser.externalId.trim()
-      : "";
-  return {
-    canonicalUserId: externalId || clerkUserId,
-    link: null,
-    linkedViaIdentityLink: false,
-  };
 }
 
 async function resolveClerkUserAcrossInstances(anyId) {
@@ -320,22 +334,32 @@ async function resolveAuthContext(req) {
   if (!clerkUser) return null;
 
   const client = sanityWriteClient();
-  const { canonicalUserId, link, linkedViaIdentityLink } = await resolveCanonicalForClerkUser(
+  const {
+    canonicalUserId,
+    canonicalDocId: resolvedCanonicalDocId,
+    link,
+    linkedViaIdentityLink,
+    identityStatus,
+  } = await resolveCanonicalIdentity({
     client,
-    instance.id,
+    instanceId: instance.id,
     clerkUser,
-    clerkUserId,
-  );
+    fallbackUserId: clerkUserId,
+    getIdentityLink,
+    isProtectedRecoveryIdentity,
+    verifyLegacyDevEmailOwnership,
+  });
 
-  const publicMeta = clerkUser?.publicMetadata || {};
-  let isAdmin =
-    publicMeta.isAdmin === true ||
-    publicMeta.role === "admin" ||
-    (Array.isArray(publicMeta.roles) && publicMeta.roles.includes("admin"));
-
-  if (!isAdmin && client) {
-    const docs = await getSanityUserDocs(client, canonicalUserId).catch(() => []);
-    isAdmin = docs.some((d) => d?.isAdmin === true);
+  // Authoritative permission model: administrator status comes only from the
+  // single canonical server-managed Sanity user document selected by the
+  // verified identity mapping. Clerk metadata and duplicate documents never
+  // grant admin access. Ambiguous matches throw and fail closed.
+  let isAdmin = false;
+  let canonicalDocId = resolvedCanonicalDocId || null;
+  if (client) {
+    const docs = await getSanityUserDocs(client, canonicalUserId, { canonicalDocId });
+    isAdmin = isAdminFromUserDocs(docs, identityStatus);
+    if (!canonicalDocId && docs[0]?._id) canonicalDocId = docs[0]._id;
   }
 
   return {
@@ -344,6 +368,8 @@ async function resolveAuthContext(req) {
     issuer: instance.issuer,
     clerkUserId,
     canonicalUserId,
+    canonicalDocId,
+    identityStatus,
     linkedViaIdentityLink,
     identityLink: link,
     isAdmin,
@@ -351,68 +377,6 @@ async function resolveAuthContext(req) {
     clerkClient,
     claims: payload,
   };
-}
-
-async function getSanityUserDocs(client, canonicalUserId) {
-  if (!client || !canonicalUserId) return [];
-  return client.fetch(
-    `*[_type == "users" && (clerkId == $id || clerkProdId == $id)] | order(isAdmin desc, _updatedAt desc)`,
-    { id: canonicalUserId },
-  );
-}
-
-const ensureUserDocInFlight = new Map();
-
-async function ensureSanityUserDoc(client, canonicalUserId, clerkUser) {
-  if (!client || !canonicalUserId) {
-    throw new Error("Cannot ensure a Sanity user document without a client and canonical user ID");
-  }
-  // Serialize concurrent calls for the same canonical user in this process.
-  // The deterministic document ID below also protects against duplicate
-  // creation if two server processes race.
-  const inFlight = ensureUserDocInFlight.get(canonicalUserId);
-  if (inFlight) return inFlight;
-
-  const work = (async () => {
-    const docs = await getSanityUserDocs(client, canonicalUserId);
-    if (docs.length > 0) {
-      const primary = docs[0];
-      if (clerkUser?.id && clerkUser.id !== canonicalUserId && primary.clerkProdId !== clerkUser.id) {
-        await client.patch(primary._id).set({ clerkProdId: clerkUser.id }).commit().catch(() => {});
-      }
-      return { primary, all: docs };
-    }
-
-    const email = clerkUser?.emailAddresses?.[0]?.emailAddress || "";
-    const fullName = [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(" ").trim();
-    const safeId = String(canonicalUserId).replace(/[^a-zA-Z0-9_-]/g, "_");
-    try {
-      const created = await client.createIfNotExists({
-        _id: `users-${safeId}`,
-        _type: "users",
-        clerkId: canonicalUserId,
-        ...(clerkUser?.id && clerkUser.id !== canonicalUserId ? { clerkProdId: clerkUser.id } : {}),
-        email,
-        ...(fullName ? { name: fullName, userName: fullName } : {}),
-        points: Number(clerkUser?.unsafeMetadata?.points || 0),
-      });
-      return { primary: created, all: [created] };
-    } catch (error) {
-      // Another process may have created the deterministic document first.
-      const raced = await getSanityUserDocs(client, canonicalUserId);
-      if (raced.length > 0) return { primary: raced[0], all: raced };
-      throw error;
-    }
-  })();
-
-  ensureUserDocInFlight.set(canonicalUserId, work);
-  try {
-    return await work;
-  } finally {
-    if (ensureUserDocInFlight.get(canonicalUserId) === work) {
-      ensureUserDocInFlight.delete(canonicalUserId);
-    }
-  }
 }
 
 async function attachAuthIfPresent(req, _res, next) {
@@ -433,6 +397,9 @@ async function requireAuth(req, res, next) {
     req.auth = auth;
     next();
   } catch (error) {
+    if (String(error?.code || "").startsWith("canonical_profile_")) {
+      return res.status(error.statusCode || 409).json({ error: error.message, code: error.code });
+    }
     return res.status(401).json({ error: "Invalid or expired session token", details: error?.message });
   }
 }
@@ -991,10 +958,13 @@ app.post("/api/users/ensure", requireAuth, async (req, res) => {
     const client = sanityWriteClient();
     if (!client) return res.status(503).json({ error: "Sanity is not configured" });
 
+    const allowNewRelayProfile = req.body?.newRelayAccount === true;
     const { primary, all } = await ensureSanityUserDoc(
       client,
       req.auth.canonicalUserId,
       req.auth.clerkUser,
+      req.auth.identityStatus,
+      { allowNewRelayProfile, canonicalDocId: req.auth.canonicalDocId },
     );
     return res.json({
       success: true,
@@ -1007,9 +977,31 @@ app.post("/api/users/ensure", requireAuth, async (req, res) => {
       userDocumentCount: all.length,
     });
   } catch (error) {
+    if (
+      error?.code === "recovery_required" ||
+      error?.code === "owner_assisted_required" ||
+      String(error?.code || "").startsWith("canonical_profile_")
+    ) {
+      return res.status(error.statusCode || 409).json({ error: error.message, code: error.code });
+    }
     console.error("❌ [USERS] Ensure profile error:", error?.message || error);
     return res.status(500).json({ error: "Could not ensure user profile" });
   }
+});
+
+// Authoritative session/privilege status for the client. The server verifies
+// the Clerk token and reads administrator status from Sanity only.
+app.get("/api/auth/session", requireAuth, (req, res) => {
+  return res.json({
+    success: true,
+    instance: req.auth.instanceId,
+    clerkUserId: req.auth.clerkUserId,
+    canonicalUserId: req.auth.canonicalUserId,
+    canonicalDocId: req.auth.canonicalDocId || null,
+    linked: req.auth.linkedViaIdentityLink === true,
+    identityStatus: req.auth.identityStatus || "unknown",
+    isAdmin: req.auth.isAdmin === true,
+  });
 });
 
 // ─── Apple Private Relay secure recovery and relinking ───────────────────────
@@ -1127,10 +1119,15 @@ async function getProductionUserById(productionClient, productionClerkUserId) {
   }
 }
 
-async function isAdminCanonicalUser(client, canonicalId) {
+async function isAdminCanonicalUser(client, canonicalId, canonicalDocId = null) {
   if (!client || !canonicalId) return false;
-  const docs = await getSanityUserDocs(client, canonicalId).catch(() => []);
-  return docs.some((doc) => doc?.isAdmin === true);
+  try {
+    const docs = await getSanityUserDocs(client, canonicalId, { canonicalDocId });
+    return isAdminFromUserDocs(docs, "linked");
+  } catch {
+    // Ambiguous or unresolved admin checks fail closed and require owner review.
+    return true;
+  }
 }
 
 async function hasMeaningfulProductionUserData(client, productionClerkUserId) {
@@ -1187,6 +1184,11 @@ async function linkProductionIdentity({
   const linkId = authIdentityDocId("production", productionClerkUserId);
   const guardId = identityGuardDocId(canonicalId);
   const auditId = `recoveryAudit-${crypto.randomUUID()}`;
+  const canonicalDocs = await getSanityUserDocs(client, canonicalId);
+  if (canonicalDocs.length !== 1) {
+    throw new Error("Canonical Sanity profile is missing or ambiguous; owner review required");
+  }
+  const canonicalDocId = canonicalDocs[0]._id;
 
   let transaction = client
     .transaction()
@@ -1196,6 +1198,7 @@ async function linkProductionIdentity({
       instance: "production",
       clerkUserId: productionClerkUserId,
       canonicalId,
+      canonicalDocId,
       method,
       linkedAt: nowIso,
       importedClerkUserId: importedUser.id,
@@ -1204,6 +1207,7 @@ async function linkProductionIdentity({
       _id: guardId,
       _type: "identityGuard",
       canonicalId,
+      canonicalDocId,
       productionClerkUserId,
       method,
       linkedAt: nowIso,
@@ -1214,6 +1218,7 @@ async function linkProductionIdentity({
       event: "identity_linked",
       productionClerkUserId,
       canonicalId,
+      canonicalDocId,
       method,
       linkedAt: nowIso,
       requestIp: requestIp || "unknown",
@@ -1267,12 +1272,12 @@ async function linkProductionIdentity({
   );
 
   try {
-    await ensureSanityUserDoc(client, canonicalId, importedUser);
+    await ensureSanityUserDoc(client, canonicalId, importedUser, "linked", { canonicalDocId });
   } catch (error) {
     console.warn("⚠️ [RECOVERY] Canonical profile ensure failed:", error?.message || error);
   }
 
-  return { canonicalId, metadataSynced, auditId };
+  return { canonicalId, canonicalDocId, metadataSynced, auditId };
 }
 
 async function findActiveRecoveryCode(client, normalizedCode) {
@@ -1295,7 +1300,7 @@ app.post("/api/recovery/code/issue", requireAuth, async (req, res) => {
     if (isProtectedRecoveryIdentity({ canonicalId: req.auth.canonicalUserId })) {
       return res.status(403).json({ error: "This account requires owner-assisted recovery", code: "protected_account" });
     }
-    if (await isAdminCanonicalUser(sanityWriteClient(), req.auth.canonicalUserId)) {
+    if (await isAdminCanonicalUser(sanityWriteClient(), req.auth.canonicalUserId, req.auth.canonicalDocId)) {
       return res.status(403).json({ error: "This account requires owner-assisted recovery", code: "admin_manual_review" });
     }
 
@@ -1626,7 +1631,7 @@ app.post("/api/recovery/legacy/verify", async (req, res) => {
     if (isProtectedRecoveryIdentity({ canonicalId, productionClerkUserId })) {
       return res.status(403).json({ error: "This account requires owner-assisted recovery", code: "protected_account" });
     }
-    if (await isAdminCanonicalUser(client, canonicalId)) {
+    if (await isAdminCanonicalUser(client, canonicalId, developmentCanonical.canonicalDocId)) {
       return res.status(403).json({ error: "This account requires owner-assisted recovery", code: "admin_manual_review" });
     }
     if (await hasMeaningfulProductionUserData(client, productionClerkUserId)) {
@@ -1753,7 +1758,7 @@ app.get("/api/wallet", requireAuth, async (req, res) => {
     const client = sanityWriteClient();
     if (!client) return res.status(503).json({ error: "Sanity is not configured" });
 
-    const { primary } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser);
+    const { primary } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser, req.auth.identityStatus, { canonicalDocId: req.auth.canonicalDocId });
     const meta = req.auth.clerkUser?.unsafeMetadata || {};
 
     const points = typeof primary.points === "number" ? primary.points : Number(meta.points || 0);
@@ -1794,7 +1799,7 @@ app.post("/api/wallet/daily-reward", requireAuth, async (req, res) => {
     const client = sanityWriteClient();
     if (!client) return res.status(503).json({ error: "Sanity is not configured" });
 
-    const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser);
+    const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser, req.auth.identityStatus, { canonicalDocId: req.auth.canonicalDocId });
     const meta = req.auth.clerkUser?.unsafeMetadata || {};
     const today = new Date().toISOString().split("T")[0];
     const currentLastDate = primary.lastRewardDate || meta.lastRewardDate || null;
@@ -1889,6 +1894,8 @@ app.post("/api/wallet/transfer", requireAuth, async (req, res) => {
       client,
       senderId,
       req.auth.clerkUser,
+      req.auth.identityStatus,
+      { canonicalDocId: req.auth.canonicalDocId },
     );
     const senderPoints = typeof senderPrimary.points === "number" ? senderPrimary.points : 0;
     if (senderPoints < amount) {
@@ -1897,20 +1904,21 @@ app.post("/api/wallet/transfer", requireAuth, async (req, res) => {
 
     const recipientMatch = await resolveClerkUserAcrossInstances(recipientId).catch(() => null);
     const recipientClerkUser = recipientMatch?.user || null;
-    const recipientCanonicalId = recipientClerkUser
-      ? (
-          await resolveCanonicalForClerkUser(
-            client,
-            recipientMatch.instance.id,
-            recipientClerkUser,
-            recipientClerkUser.id,
-          )
-        ).canonicalUserId
-      : recipientId;
+    const recipientResolution = recipientClerkUser
+      ? await resolveCanonicalForClerkUser(
+          client,
+          recipientMatch.instance.id,
+          recipientClerkUser,
+          recipientClerkUser.id,
+        )
+      : null;
+    const recipientCanonicalId = recipientResolution?.canonicalUserId || recipientId;
     const { primary: recipientPrimary, all: recipientDocs } = await ensureSanityUserDoc(
       client,
       recipientCanonicalId,
       recipientClerkUser,
+      recipientResolution?.identityStatus || "new_user",
+      { canonicalDocId: recipientResolution?.canonicalDocId || null },
     );
 
     const newSenderPoints = senderPoints - amount;
@@ -2270,7 +2278,7 @@ app.post("/api/wallet/spend", requireAuth, async (req, res) => {
 
     const idempotencyKey = keyResult.key;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser);
+      const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser, req.auth.identityStatus, { canonicalDocId: req.auth.canonicalDocId });
       const currentPoints = typeof primary.points === "number" && Number.isFinite(primary.points)
         ? primary.points
         : 0;
@@ -2381,7 +2389,7 @@ app.post("/api/wallet/refund", requireAuth, async (req, res) => {
 
     const idempotencyKey = keyResult.key;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser);
+      const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser, req.auth.identityStatus, { canonicalDocId: req.auth.canonicalDocId });
       const currentPoints = typeof primary.points === "number" && Number.isFinite(primary.points)
         ? primary.points
         : 0;
@@ -2531,7 +2539,7 @@ app.post("/api/wallet/confirm-stripe-purchase", requireAuth, async (req, res) =>
       return res.status(403).json({ error: "Payment does not belong to the authenticated user" });
     }
 
-    const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser);
+    const { primary, all } = await ensureSanityUserDoc(client, req.auth.canonicalUserId, req.auth.clerkUser, req.auth.identityStatus, { canonicalDocId: req.auth.canonicalDocId });
     const existingTx = Array.isArray(primary.transactions) ? primary.transactions : [];
     if (existingTx.some((t) => t?.id === txKey)) {
       return res.json({
@@ -2594,6 +2602,8 @@ app.post("/api/referrals/apply", requireAuth, async (req, res) => {
       client,
       currentCanonicalId,
       req.auth.clerkUser,
+      req.auth.identityStatus,
+      { canonicalDocId: req.auth.canonicalDocId },
     );
 
     if (currentDoc.referralBy || req.auth.clerkUser?.unsafeMetadata?.referralBy) {
@@ -2783,7 +2793,9 @@ async function handleClerkWebhook(req, res, instanceId, signingSecret) {
         data.email_addresses?.[0]?.email_address ||
         "";
       const fullName = [data.first_name, data.last_name].filter(Boolean).join(" ").trim();
-      const existing = await getSanityUserDocs(client, canonicalId);
+      const existing = await getSanityUserDocs(client, canonicalId, {
+        canonicalDocId: link?.canonicalDocId || null,
+      });
       if (existing.length > 0) {
         const patch = {};
         if (!link && prodId && prodId !== canonicalId) patch.clerkProdId = prodId;
@@ -2795,16 +2807,10 @@ async function handleClerkWebhook(req, res, instanceId, signingSecret) {
         if (Object.keys(patch).length > 0) {
           await client.patch(existing[0]._id).set(patch).commit();
         }
-      } else if (canonicalId) {
-        await client.create({
-          _type: "users",
-          clerkId: canonicalId,
-          ...(!link && prodId && prodId !== canonicalId ? { clerkProdId: prodId } : {}),
-          email,
-          ...(fullName ? { name: fullName, userName: fullName } : {}),
-          points: Number(data.unsafe_metadata?.points || 0),
-        });
       }
+      // Never create a profile from a webhook. Profile creation is idempotent
+      // and identity-checked in POST /api/users/ensure, so a webhook race can
+      // no longer create a duplicate document.
     }
     // Note: on user.deleted we intentionally preserve historical orders/records.
     res.json({ received: true, type: eventType, instance: instanceId });
@@ -2833,6 +2839,62 @@ app.post("/api/webhooks/clerk", async (req, res) => {
   return handleClerkWebhook(req, res, instanceId, secret);
 });
 
+async function resolveVerifiedPointsTarget(client, targetId, reqAuth) {
+  const rawTarget = typeof targetId === "string" ? targetId.trim() : "";
+  if (!rawTarget) return { error: { status: 400, message: "Invalid target user" } };
+
+  const docById = await client
+    .fetch(
+      `*[_type == "users" && _id == $id][0]{_id, clerkId, clerkProdId, recoveryPlaceholder}`,
+      { id: rawTarget },
+    )
+    .catch(() => null);
+  if (docById?.recoveryPlaceholder === true) {
+    return { error: { status: 409, message: "Recovery placeholder profiles cannot be modified" } };
+  }
+
+  const isSelf = rawTarget === reqAuth.canonicalUserId || rawTarget === reqAuth.clerkUserId;
+  if (!docById && isSelf) {
+    return {
+      canonicalUserId: reqAuth.canonicalUserId,
+      clerkUser: reqAuth.clerkUser,
+      resolution: {
+        canonicalUserId: reqAuth.canonicalUserId,
+        canonicalDocId: reqAuth.canonicalDocId,
+        identityStatus: reqAuth.identityStatus,
+      },
+    };
+  }
+
+  const lookupId = docById
+    ? String(docById.clerkProdId || "").trim() || String(docById.clerkId || "").trim()
+    : rawTarget;
+  if (!lookupId) {
+    return { error: { status: 409, message: "Target identity could not be verified" } };
+  }
+
+  const match = await resolveClerkUserAcrossInstances(lookupId).catch(() => null);
+  const clerkUser = match?.user || null;
+  if (!clerkUser) {
+    if (docById) {
+      return { error: { status: 409, message: "Target identity could not be verified" } };
+    }
+    return { error: { status: 404, message: "Target user not found" } };
+  }
+
+  const resolution = await resolveCanonicalForClerkUser(
+    client,
+    match.instance.id,
+    clerkUser,
+    clerkUser.id,
+  );
+  return {
+    canonicalUserId: resolution?.canonicalUserId || clerkUser.id,
+    clerkUser,
+    resolution,
+  };
+}
+
 // Authenticated points endpoint (legacy path preserved, secured with Clerk JWT)
 app.post("/api/update-user-points", requireAuth, async (req, res) => {
   try {
@@ -2857,22 +2919,19 @@ app.post("/api/update-user-points", requireAuth, async (req, res) => {
       return res.status(503).json({ error: "Server auth/database is not configured" });
     }
 
-    const recipientMatch = await resolveClerkUserAcrossInstances(userId).catch(() => null);
-    const recipientClerk = recipientMatch?.user || null;
-    const recipientCanonical = recipientClerk
-      ? (
-          await resolveCanonicalForClerkUser(
-            client,
-            recipientMatch.instance.id,
-            recipientClerk,
-            recipientClerk.id,
-          )
-        ).canonicalUserId
-      : userId;
+    const recipientTarget = await resolveVerifiedPointsTarget(client, userId, req.auth);
+    if (recipientTarget.error) {
+      return res.status(recipientTarget.error.status).json({ error: recipientTarget.error.message });
+    }
+    const recipientClerk = recipientTarget.clerkUser;
+    const recipientResolution = recipientTarget.resolution;
+    const recipientCanonical = recipientTarget.canonicalUserId;
     const { primary: recipientPrimary, all: recipientDocs } = await ensureSanityUserDoc(
       client,
       recipientCanonical,
       recipientClerk,
+      recipientResolution?.identityStatus || "new_user",
+      { canonicalDocId: recipientResolution?.canonicalDocId || null },
     );
 
     const recipientCurrentPoints = typeof recipientPrimary.points === "number" ? recipientPrimary.points : 0;
@@ -2897,22 +2956,19 @@ app.post("/api/update-user-points", requireAuth, async (req, res) => {
     });
 
     if (senderId && pointsToAdd > 0) {
-      const senderMatch = await resolveClerkUserAcrossInstances(senderId).catch(() => null);
-      const senderClerk = senderMatch?.user || null;
-      const senderCanonical = senderClerk
-        ? (
-            await resolveCanonicalForClerkUser(
-              client,
-              senderMatch.instance.id,
-              senderClerk,
-              senderClerk.id,
-            )
-          ).canonicalUserId
-        : senderId;
+      const senderTarget = await resolveVerifiedPointsTarget(client, senderId, req.auth);
+      if (senderTarget.error) {
+        return res.status(senderTarget.error.status).json({ error: senderTarget.error.message });
+      }
+      const senderClerk = senderTarget.clerkUser;
+      const senderResolution = senderTarget.resolution;
+      const senderCanonical = senderTarget.canonicalUserId;
       const { primary: senderPrimary, all: senderDocs } = await ensureSanityUserDoc(
         client,
         senderCanonical,
         senderClerk,
+        senderResolution?.identityStatus || "new_user",
+        { canonicalDocId: senderResolution?.canonicalDocId || null },
       );
       const senderCurrentPoints = typeof senderPrimary.points === "number" ? senderPrimary.points : 0;
       if (senderCurrentPoints < pointsToAdd) {

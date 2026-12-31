@@ -72,8 +72,28 @@ export default function SignUpScreen() {
         // backend is temporarily unavailable.
         try {
           await ensureServerUserProfile(getToken);
-        } catch (profileError) {
+        } catch (profileError: any) {
           console.warn("Profile bootstrap failed after sign-up:", profileError);
+          if (
+            profileError?.code === "recovery_required" ||
+            profileError?.code === "owner_assisted_required"
+          ) {
+            await showAlert(
+              "Account recovery needed",
+              profileError?.code === "recovery_required"
+                ? "This account needs secure account recovery before it can be used. Open Account Recovery."
+                : "This account needs owner-assisted recovery. Contact support.",
+              [
+                {
+                  text: "Open Account Recovery",
+                  onPress: () => router.push("/recovery" as any),
+                },
+              ],
+            );
+            return;
+          }
+          await showAlert("Error", profileError?.message || "Could not load your profile.");
+          return;
         }
 
         // Send welcome notification to new user

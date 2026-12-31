@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
-import { useUser } from "@clerk/clerk-expo";
-import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { useEffect, useRef, useState } from "react";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import Constants from "expo-constants";
+import { buildClerkAuthHeaders } from "@/app/utils/clerkUser";
 
 type AdminAccess = {
   isAdmin: boolean;
@@ -8,10 +9,22 @@ type AdminAccess = {
   error: boolean;
 };
 
-/** Read admin status from the Sanity user record used by the admin console. */
+function getApiBaseUrl(): string {
+  const extra = Constants.expoConfig?.extra as { serverUrl?: string; apiOrigin?: string } | undefined;
+  return (process.env.EXPO_PUBLIC_SERVER_URL || extra?.serverUrl || extra?.apiOrigin || "").replace(/\/$/, "");
+}
+
+/**
+ * Administrator access comes only from the server-verified session endpoint.
+ * The server reads `isAdmin` from the Sanity user document managed by the
+ * backend; Clerk metadata and client-supplied values are never trusted.
+ */
 export function useAdminAccess(): AdminAccess {
   const { isLoaded, user } = useUser();
-  const canonicalId = getCanonicalUserId(user);
+  const { getToken } = useAuth();
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const userId = user?.id ?? null;
   const [access, setAccess] = useState<AdminAccess>({
     isAdmin: false,
     loading: true,
@@ -20,40 +33,52 @@ export function useAdminAccess(): AdminAccess {
 
   useEffect(() => {
     let active = true;
+    // Clear any previous account's privilege state immediately when the
+    // signed-in identity changes or signs out.
+    setAccess({ isAdmin: false, loading: isLoaded && Boolean(userId), error: false });
     if (!isLoaded) return () => { active = false; };
-    if (!user || !canonicalId) {
+    if (!userId) {
       setAccess({ isAdmin: false, loading: false, error: false });
       return () => { active = false; };
     }
 
-    const publicMetadata = user.publicMetadata as Record<string, unknown>;
-    const hasClerkAdminRole =
-      publicMetadata.isAdmin === true ||
-      publicMetadata.role === "admin" ||
-      (Array.isArray(publicMetadata.roles) && publicMetadata.roles.includes("admin"));
-    if (hasClerkAdminRole) {
-      setAccess({ isAdmin: true, loading: false, error: false });
+    const baseUrl = getApiBaseUrl();
+    if (!baseUrl) {
+      setAccess({ isAdmin: false, loading: false, error: true });
       return () => { active = false; };
     }
 
-    setAccess({ isAdmin: false, loading: true, error: false });
-    import("@/sanityClient")
-      .then(({ client }) =>
-        client.fetch<{ isAdmin?: boolean } | null>(
-          '*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]{isAdmin}',
-          { clerkId: canonicalId, prodId: user.id },
-        ),
-      )
-      .then((record) => {
-        if (active) setAccess({ isAdmin: record?.isAdmin === true, loading: false, error: false });
-      })
-      .catch((error) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    (async () => {
+      try {
+        const headers = await buildClerkAuthHeaders(() => getTokenRef.current());
+        if (!headers.Authorization) {
+          if (active) setAccess({ isAdmin: false, loading: false, error: false });
+          return;
+        }
+        const response = await fetch(`${baseUrl}/api/auth/session`, {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`Session check failed (${response.status})`);
+        const payload = (await response.json().catch(() => ({}))) as { isAdmin?: boolean };
+        if (active) setAccess({ isAdmin: payload?.isAdmin === true, loading: false, error: false });
+      } catch (error) {
         console.warn("Could not verify admin access:", error);
         if (active) setAccess({ isAdmin: false, loading: false, error: true });
-      });
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
 
-    return () => { active = false; };
-  }, [isLoaded, canonicalId, user?.id]);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isLoaded, userId]);
 
   return access;
 }

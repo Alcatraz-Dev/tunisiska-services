@@ -42,10 +42,13 @@ function safeDocIdPart(value) {
 const args = process.argv.slice(2);
 const productionUserId = argValue("--production-user-id");
 const canonicalId = argValue("--canonical-id");
+const requestedCanonicalDocId = argValue("--canonical-doc-id");
 const note = argValue("--note");
 const confirm = args.includes("--confirm");
 const ownerVerified = args.includes("--owner-verified-identity");
 const allowAdmin = args.includes("--allow-admin");
+const existingProductionLink = args.includes("--existing-production-link");
+const allowProductionPlaceholderAdmin = args.includes("--allow-production-placeholder-admin");
 if (!productionUserId || !canonicalId) {
   fail("missing_arguments", "Provide --production-user-id and --canonical-id");
 }
@@ -93,18 +96,22 @@ try {
   const list = await clerk.users.getUserList({ externalId: [canonicalId], limit: 1 });
   const importedUsers = Array.isArray(list?.data) ? list.data : Array.isArray(list) ? list : [];
   const importedUser = importedUsers[0] || null;
-  if (!importedUser) {
-    fail("target_not_ready", "No imported Production user with externalId == canonicalId exists yet");
+  if (!importedUser && !existingProductionLink) {
+    fail(
+      "target_not_ready",
+      "No imported Production user with externalId == canonicalId exists yet. When the Clerk import was not executed, pass --existing-production-link after owner verification.",
+    );
   }
-  if (importedUser.id === productionUserId) {
+  if (importedUser && importedUser.id === productionUserId) {
     fail("same_identity", "Production user is already the imported user");
   }
+  const importedClerkUserId = importedUser?.id || null;
 
   const [existingLink, existingGuard, canonicalDocs] = await Promise.all([
     sanity.fetch(`*[_id == $id][0]{_id}`, { id: linkId }),
     sanity.fetch(`*[_id == $id][0]{_id}`, { id: guardId }),
     sanity.fetch(
-      `*[_type == "users" && (clerkId == $c || clerkProdId == $c)]{_id, isAdmin, points}`,
+      `*[_type == "users" && (clerkId == $c || clerkProdId == $c)]{_id, clerkId, clerkProdId, isAdmin, points}`,
       { c: canonicalId },
     ),
   ]);
@@ -113,7 +120,25 @@ try {
   if (!Array.isArray(canonicalDocs) || canonicalDocs.length === 0) {
     fail("canonical_profile_missing", "Canonical Sanity profile was not found");
   }
-  const canonicalIsAdmin = canonicalDocs.some((doc) => doc?.isAdmin === true);
+  let canonicalDoc = null;
+  if (requestedCanonicalDocId) {
+    canonicalDoc =
+      canonicalDocs.find((doc) => doc?._id === requestedCanonicalDocId) || null;
+    if (!canonicalDoc) {
+      fail(
+        "canonical_doc_not_matched",
+        "--canonical-doc-id must be one of the Sanity documents that carry this canonical ID",
+      );
+    }
+  } else if (canonicalDocs.length === 1) {
+    canonicalDoc = canonicalDocs[0];
+  } else {
+    fail(
+      "canonical_doc_ambiguous",
+      "Multiple Sanity documents carry this canonical ID. Review them and pass --canonical-doc-id with the original document.",
+    );
+  }
+  const canonicalIsAdmin = canonicalDoc?.isAdmin === true || canonicalDocs.some((doc) => doc?.isAdmin === true);
   if (canonicalIsAdmin && !allowAdmin) {
     fail("admin_manual_review", "Canonical profile is an admin; pass --allow-admin only after separate owner/admin approval");
   }
@@ -123,19 +148,24 @@ try {
     { p: productionUserId },
   );
   for (const doc of productionUserDocs || []) {
-    const hasData =
+    const hasValueData =
       Number(doc?.points || 0) > 0 ||
       (Array.isArray(doc?.transactions) && doc.transactions.length > 0) ||
       (Array.isArray(doc?.referrals) && doc.referrals.length > 0) ||
       Boolean(doc?.referralBy) ||
-      doc?.isAdmin === true ||
       doc?.isDriver === true ||
       Number(doc?.streak || 0) > 0 ||
       Boolean(doc?.lastRewardDate);
-    if (hasData) {
+    if (hasValueData) {
       fail(
         "production_account_has_data",
         "Production account has application data; do not merge. Resolve with manual owner review",
+      );
+    }
+    if (doc?.isAdmin === true && !allowProductionPlaceholderAdmin) {
+      fail(
+        "production_placeholder_is_admin",
+        "Production placeholder document has isAdmin=true; pass --allow-production-placeholder-admin only after owner review",
       );
     }
   }
@@ -152,7 +182,8 @@ try {
     mode: confirm ? "confirm" : "dry-run",
     productionUserId,
     canonicalId,
-    importedClerkUserId: importedUser.id,
+    canonicalDocId: canonicalDoc?._id || null,
+    importedClerkUserId,
     canonicalProfileCount: canonicalDocs.length,
     canonicalIsAdmin,
     productionProfileDocCount: Array.isArray(productionUserDocs) ? productionUserDocs.length : 0,
@@ -183,9 +214,10 @@ try {
       instance: "production",
       clerkUserId: productionUserId,
       canonicalId,
+      canonicalDocId: canonicalDoc._id,
       method: "owner_assisted_manual",
       linkedAt: nowIso,
-      importedClerkUserId: importedUser.id,
+      importedClerkUserId,
       ownerVerifiedIdentity: true,
       note: note || "",
     })
@@ -193,6 +225,7 @@ try {
       _id: guardId,
       _type: "identityGuard",
       canonicalId,
+      canonicalDocId: canonicalDoc._id,
       productionClerkUserId: productionUserId,
       method: "owner_assisted_manual",
       linkedAt: nowIso,
@@ -204,7 +237,8 @@ try {
       method: "owner_assisted_manual",
       productionClerkUserId: productionUserId,
       canonicalId,
-      importedClerkUserId: importedUser.id,
+      canonicalDocId: canonicalDoc._id,
+      importedClerkUserId,
       ownerVerifiedIdentity: true,
       linkedAt: nowIso,
       note: note || "",
@@ -220,6 +254,15 @@ try {
     }
   }
   await tx.commit();
+
+  // Add the additive clerkProdId link to the explicit original document so
+  // every server lookup resolves it. No data is merged.
+  if (canonicalDoc?._id) {
+    await sanity
+      .patch(canonicalDoc._id)
+      .set({ clerkProdId: productionUserId })
+      .commit();
+  }
 
   for (const doc of productionUserDocs || []) {
     await sanity

@@ -1,6 +1,7 @@
 import React from "react";
 import { TouchableOpacity, View, ActivityIndicator, Alert } from "react-native";
-import { useOAuth, useUser } from "@clerk/clerk-expo";
+import { useAuth, useOAuth, useUser } from "@clerk/clerk-expo";
+import { useRouter } from "expo-router";
 import { useWarmUpBrowser } from "../hooks/useWarmUpBrowser";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
@@ -12,6 +13,7 @@ import { showAlert } from "../utils/showAlert";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { registerForPushNotificationsAsync } from "../hooks/usePushNotifications";
 import { createNewUser } from "../hooks/useQuery";
+import { ensureServerUserProfile } from "../services/userProfileApi";
 import { nativeNotifyAPI } from "../services/nativeNotifyApi";
 import { getCanonicalUserId } from "../utils/clerkUser";
 
@@ -25,6 +27,8 @@ type Props = {
 export default function AppleSignInButton({ setUserProfile, forceDark }: Props) {
   useWarmUpBrowser();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
+  const router = useRouter();
   const { startOAuthFlow } = useOAuth({ strategy: "oauth_apple" });
   const [loading, setLoading] = React.useState(false);
 
@@ -126,6 +130,55 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
 
         if (user && user?.emailAddresses[0]?.emailAddress) {
           const canonicalId = getCanonicalUserId(user);
+          let profileReady = false;
+          try {
+            await ensureServerUserProfile(getToken);
+            profileReady = true;
+          } catch (profileError: any) {
+            console.warn("Profile ensure after Apple sign-in failed:", profileError);
+            if (profileError?.code === "recovery_required") {
+              await showAlert(
+                "Account recovery needed",
+                "This Apple sign-in uses Hide My Email. If you used Tunisiska before, recover your existing account. If you are new, create a new profile.",
+                [
+                  {
+                    text: "Recover existing account",
+                    onPress: () => router.push("/recovery" as any),
+                  },
+                  {
+                    text: "I am new — create a new profile",
+                    onPress: () => {
+                      void (async () => {
+                        try {
+                          await ensureServerUserProfile(getToken, { newRelayAccount: true });
+                          router.replace("/" as any);
+                        } catch (newError: any) {
+                          await showAlert(
+                            "Account recovery needed",
+                            newError?.message || "Could not create a new profile.",
+                          );
+                        }
+                      })();
+                    },
+                  },
+                ],
+              );
+            } else if (profileError?.code === "owner_assisted_required") {
+              await showAlert(
+                "Account recovery needed",
+                "This account needs owner-assisted recovery. Contact support.",
+                [
+                  {
+                    text: "Open Account Recovery",
+                    onPress: () => router.push("/recovery" as any),
+                  },
+                ],
+              );
+            } else {
+              await showAlert("Error", profileError?.message || "Could not load your profile.");
+            }
+          }
+          if (!profileReady) return;
           const token = await registerForPushNotificationsAsync();
           const data = await createNewUser({
             name: user.firstName || "",

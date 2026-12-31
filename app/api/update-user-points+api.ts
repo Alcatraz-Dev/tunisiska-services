@@ -17,17 +17,16 @@ export async function POST(request: Request) {
     const clerkClient = createClerkClient({ secretKey });
     const caller = await clerkClient.users.getUser(claims.sub);
     const callerCanonicalId = caller.externalId || caller.id;
-    const isAdmin =
-      caller.publicMetadata?.isAdmin === true ||
-      caller.publicMetadata?.role === 'admin';
-
+    // Never trust Clerk metadata for privileges. This legacy route is
+    // read-only (HTTP 410); all wallet mutations use /api/wallet/* on the
+    // authoritative server, which checks Sanity isAdmin server-side.
     const body = await request.json();
     const { userId, pointsToAdd, senderId } = body || {};
     if (!userId || typeof pointsToAdd !== 'number' || !Number.isFinite(pointsToAdd)) {
       return Response.json({ error: 'Invalid request data' }, { status: 400 });
     }
 
-    if (!isAdmin && senderId !== callerCanonicalId && userId !== callerCanonicalId) {
+    if (senderId !== callerCanonicalId && userId !== callerCanonicalId) {
       return Response.json({ error: 'Forbidden' }, { status: 403 });
     }
 

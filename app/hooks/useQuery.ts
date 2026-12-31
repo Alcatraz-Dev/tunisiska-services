@@ -18,33 +18,26 @@ export const createNewUser = async ({
   clerkProdId?: string;
   pushToken: any;
 }) => {
+  // Never create a profile directly from the client. Profile creation is
+  // owned by the authenticated, idempotent POST /api/users/ensure endpoint,
+  // which resolves the canonical identity first. Here we only update the
+  // existing document (push token and optional clerkProdId link).
   const existing = await client.fetch(
-    `*[_type == "users" && (clerkId == $clerkId || (defined($prodId) && clerkProdId == $prodId))] | order(isAdmin desc, _updatedAt desc)[0]`,
+    `*[_type == "users" && (clerkId == $clerkId || clerkId == $prodId || clerkProdId == $prodId || clerkProdId == $clerkId)] | order(isAdmin desc, _updatedAt desc)[0]`,
     { clerkId, prodId: clerkProdId || clerkId },
   );
-  if (existing?._id) {
-    const patch: Record<string, any> = {};
-    if (clerkProdId && clerkProdId !== clerkId && existing.clerkProdId !== clerkProdId) {
-      patch.clerkProdId = clerkProdId;
-    }
-    if (pushToken && existing.expoPushToken !== pushToken) {
-      patch.expoPushToken = pushToken;
-    }
-    if (Object.keys(patch).length > 0) {
-      return client.patch(existing._id).set(patch).commit();
-    }
-    return existing;
+  if (!existing?._id) return null;
+  const patch: Record<string, any> = {};
+  if (clerkProdId && clerkProdId !== clerkId && existing.clerkProdId !== clerkProdId) {
+    patch.clerkProdId = clerkProdId;
   }
-
-  const user = await client.create({
-    _type: "users",
-    name,
-    email,
-    clerkId,
-    ...(clerkProdId && clerkProdId !== clerkId ? { clerkProdId } : {}),
-    ...(pushToken ? { expoPushToken: pushToken } : {}),
-  });
-  return user;
+  if (pushToken && existing.expoPushToken !== pushToken) {
+    patch.expoPushToken = pushToken;
+  }
+  if (Object.keys(patch).length > 0) {
+    return client.patch(existing._id).set(patch).commit();
+  }
+  return existing;
 };
 
 export const liveStatusQuery = `*[_type == "liveStatus" && !(_id in path("drafts.**"))][0]{

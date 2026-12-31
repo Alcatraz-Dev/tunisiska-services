@@ -10,22 +10,48 @@ function getApiBaseUrl(): string {
 
 export type RecoveryApiError = Error & { status?: number; code?: string };
 
+const REQUEST_TIMEOUT_MS = 15_000;
+
 async function requestRecovery<T>(
   path: string,
   getToken: GetTokenFn,
   options: { method: "GET" | "POST"; body?: Record<string, unknown> },
 ): Promise<T> {
   const baseUrl = getApiBaseUrl();
-  if (!baseUrl) throw new Error("Server URL is not configured");
+  if (!baseUrl) {
+    const error = new Error("Server URL is not configured") as RecoveryApiError;
+    error.code = "config";
+    throw error;
+  }
   const headers = await buildClerkAuthHeaders(getToken, {
     ...(options.body ? { "Content-Type": "application/json" } : {}),
   });
-  if (!headers.Authorization) throw new Error("Sign in first");
-  const response = await fetch(`${baseUrl}${path}`, {
-    method: options.method,
-    headers,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  if (!headers.Authorization) {
+    const error = new Error("Sign in first") as RecoveryApiError;
+    error.status = 401;
+    error.code = "unauthenticated";
+    throw error;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method: options.method,
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (caught) {
+    const aborted = (caught as { name?: string })?.name === "AbortError";
+    const error = new Error(
+      aborted ? "The request timed out. Check your connection and try again." : "Could not reach the server.",
+    ) as RecoveryApiError;
+    error.code = aborted ? "timeout" : "network";
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(payload?.error || `Request failed (${response.status})`) as RecoveryApiError;

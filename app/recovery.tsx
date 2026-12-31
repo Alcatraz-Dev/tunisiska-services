@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, ScrollView, View } from "react-native";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ActivityIndicator, AppState, ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useAuth, useUser } from "@clerk/clerk-expo";
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
@@ -17,6 +17,8 @@ import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, spacing } from "@/app/theme/spacing";
 import { showAlert } from "@/app/utils/showAlert";
+import { useLanguage } from "@/app/hooks/useLanguage";
+import { translateNow } from "@/app/hooks/useTranslation";
 import {
   claimRecoveryCode,
   completeLegacyVerification,
@@ -27,41 +29,108 @@ import {
   type RecoveryStatus,
 } from "@/app/services/recoveryApi";
 
+type StatusPhase = "idle" | "loading" | "success" | "error";
+
 export default function AccountRecoveryScreen() {
   const router = useRouter();
   const { resolvedTheme } = useTheme();
   const theme = useThemeColors();
+  const { language } = useLanguage();
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
 
+  // Keep the changing Clerk function in a ref so it never re-triggers effects.
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const statusRef = useRef<RecoveryStatus | null>(null);
+
   const [status, setStatus] = useState<RecoveryStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
+  const [statusPhase, setStatusPhase] = useState<StatusPhase>("idle");
+  const [statusError, setStatusError] = useState("");
   const [busy, setBusy] = useState(false);
   const [issuedCode, setIssuedCode] = useState("");
   const [issuedExpiresAt, setIssuedExpiresAt] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
   const [browserCode, setBrowserCode] = useState("");
 
+  statusRef.current = status;
+
+  const tr = useCallback((text: string) => translateNow(text, languageRef.current), []);
+
   const loadStatus = useCallback(async () => {
-    if (!isLoaded || !isSignedIn) {
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      statusRef.current = null;
       setStatus(null);
-      setStatusLoading(false);
+      setStatusPhase("success");
+      setStatusError("");
       return;
     }
-    setStatusLoading(true);
+    // Deduplicate concurrent refresh/focus/foreground requests.
+    if (inFlightRef.current) return inFlightRef.current;
+
+    const hasStatus = statusRef.current !== null;
+    if (!hasStatus) setStatusPhase("loading");
+    setStatusError("");
+
+    const work = (async () => {
+      try {
+        const next = await getRecoveryStatus(() => getTokenRef.current());
+        if (!mountedRef.current) return;
+        statusRef.current = next;
+        setStatus(next);
+        setStatusPhase("success");
+        setStatusError("");
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const apiError = error as RecoveryApiError;
+        setStatusError(apiError?.message || tr("Could not load recovery status."));
+        setStatusPhase("error");
+        // Keep any previously loaded status visible; show the error state only
+        // when there is nothing reliable to display.
+        if (!statusRef.current) setStatus(null);
+      }
+    })();
+
+    inFlightRef.current = work;
     try {
-      setStatus(await getRecoveryStatus(getToken));
-    } catch (error) {
-      const apiError = error as RecoveryApiError;
-      await showAlert("Account recovery", apiError?.message || "Could not load recovery status.");
+      await work;
     } finally {
-      setStatusLoading(false);
+      if (inFlightRef.current === work) inFlightRef.current = null;
     }
-  }, [getToken, isLoaded, isSignedIn]);
+  }, [isLoaded, isSignedIn, tr]);
 
   useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isLoaded) void loadStatus();
+  }, [isLoaded, isSignedIn, loadStatus]);
+
+  // Refresh once per screen visit without creating a render loop.
+  useFocusEffect(
+    useCallback(() => {
+      if (isLoaded && isSignedIn) void loadStatus();
+      return undefined;
+    }, [isLoaded, isSignedIn, loadStatus]),
+  );
+
+  // Refresh when the app returns from background (for example after browser
+  // verification) and dedupe with any active request.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active" && isLoaded && isSignedIn) void loadStatus();
+    });
+    return () => subscription.remove();
+  }, [isLoaded, isSignedIn, loadStatus]);
 
   const finishLinked = useCallback(async () => {
     try {
@@ -71,27 +140,32 @@ export default function AccountRecoveryScreen() {
       // also update the server-controlled canonical metadata.
     }
     await showAlert(
-      "Account linked",
-      "Your old account is now linked. Your profile, points, orders and referrals are available again.",
+      tr("Account linked"),
+      tr("Your old account is now linked. Your profile, points, orders and referrals are available again."),
     );
     router.replace("/");
-  }, [router, user]);
+  }, [router, tr, user]);
+
+  const recoveryErrorMessage = useCallback(
+    (error: unknown, fallback: string) => {
+      const apiError = error as RecoveryApiError;
+      if (apiError?.code === "protected_account" || apiError?.code === "admin_manual_review") {
+        return tr("This account needs owner-assisted recovery. Contact support.");
+      }
+      return apiError?.message || tr(fallback);
+    },
+    [tr],
+  );
 
   const handleIssueCode = async () => {
     if (busy) return;
     setBusy(true);
     try {
-      const result = await issueRecoveryCode(getToken);
+      const result = await issueRecoveryCode(() => getTokenRef.current());
       setIssuedCode(result.code);
       setIssuedExpiresAt(result.expiresAt);
     } catch (error) {
-      const apiError = error as RecoveryApiError;
-      await showAlert(
-        "Recovery code",
-        apiError?.code === "protected_account" || apiError?.code === "admin_manual_review"
-          ? "This account needs owner-assisted recovery. Contact support."
-          : apiError?.message || "Could not create a recovery code.",
-      );
+      await showAlert(tr("Recovery code"), recoveryErrorMessage(error, "Could not create a recovery code."));
     } finally {
       setBusy(false);
     }
@@ -101,22 +175,16 @@ export default function AccountRecoveryScreen() {
     if (busy) return;
     const code = recoveryCode.trim();
     if (!code) {
-      await showAlert("Recovery code", "Enter your recovery code first.");
+      await showAlert(tr("Recovery code"), tr("Enter your recovery code first."));
       return;
     }
     setBusy(true);
     try {
-      await claimRecoveryCode(getToken, code);
+      await claimRecoveryCode(() => getTokenRef.current(), code);
       setRecoveryCode("");
       await finishLinked();
     } catch (error) {
-      const apiError = error as RecoveryApiError;
-      await showAlert(
-        "Account recovery",
-        apiError?.code === "protected_account" || apiError?.code === "admin_manual_review"
-          ? "This account needs owner-assisted recovery. Contact support."
-          : apiError?.message || "Could not link this account.",
-      );
+      await showAlert(tr("Account recovery"), recoveryErrorMessage(error, "Could not link this account."));
     } finally {
       setBusy(false);
     }
@@ -126,22 +194,16 @@ export default function AccountRecoveryScreen() {
     if (busy) return;
     const code = (codeValue ?? browserCode).trim();
     if (!code) {
-      await showAlert("Verification code", "Paste the verification code shown on the browser page first.");
+      await showAlert(tr("Verification code"), tr("Paste the verification code shown on the browser page first."));
       return;
     }
     setBusy(true);
     try {
-      await completeLegacyVerification(getToken, code);
+      await completeLegacyVerification(() => getTokenRef.current(), code);
       setBrowserCode("");
       await finishLinked();
     } catch (error) {
-      const apiError = error as RecoveryApiError;
-      await showAlert(
-        "Account recovery",
-        apiError?.code === "protected_account" || apiError?.code === "admin_manual_review"
-          ? "This account needs owner-assisted recovery. Contact support."
-          : apiError?.message || "Could not link this account.",
-      );
+      await showAlert(tr("Account recovery"), recoveryErrorMessage(error, "Could not link this account."));
     } finally {
       setBusy(false);
     }
@@ -151,7 +213,7 @@ export default function AccountRecoveryScreen() {
     if (busy) return;
     setBusy(true);
     try {
-      const { legacyUrl } = await startLegacyVerification(getToken);
+      const { legacyUrl } = await startLegacyVerification(() => getTokenRef.current());
       const returnUrl = Linking.createURL("/recovery-complete");
       const browserResult = await WebBrowser.openAuthSessionAsync(legacyUrl, returnUrl);
       if (browserResult.type === "success") {
@@ -159,27 +221,24 @@ export default function AccountRecoveryScreen() {
         const token =
           typeof parsed.queryParams?.token === "string" ? parsed.queryParams.token.trim() : "";
         if (token) {
-          await completeLegacyVerification(getToken, token);
+          await completeLegacyVerification(() => getTokenRef.current(), token);
           setBrowserCode("");
           await finishLinked();
           return;
         }
       }
       await showAlert(
-        "Verify old account",
-        "If the browser showed a verification code, paste it below and press Finish linking. If you did not finish signing in, start again.",
+        tr("Verify old account"),
+        tr(
+          "If the browser showed a verification code, paste it below and press Finish linking. If you did not finish signing in, start again.",
+        ),
       );
     } catch (error) {
       const apiError = error as RecoveryApiError;
       if (apiError?.code === "account_mismatch") {
-        await showAlert("Account recovery", "That verification code belongs to another account.");
+        await showAlert(tr("Account recovery"), tr("That verification code belongs to another account."));
       } else {
-        await showAlert(
-          "Account recovery",
-          apiError?.code === "protected_account" || apiError?.code === "admin_manual_review"
-            ? "This account needs owner-assisted recovery. Contact support."
-            : apiError?.message || "Could not start old-account verification.",
-        );
+        await showAlert(tr("Account recovery"), recoveryErrorMessage(error, "Could not start old-account verification."));
       }
     } finally {
       setBusy(false);
@@ -189,7 +248,7 @@ export default function AccountRecoveryScreen() {
   const handleCopyCode = async () => {
     if (!issuedCode) return;
     await Clipboard.setStringAsync(issuedCode);
-    await showAlert("Copied", "Store this code securely. It will not be shown again.");
+    await showAlert(tr("Copied"), tr("Store this code securely. It will not be shown again."));
   };
 
   if (!isLoaded) {
@@ -200,70 +259,69 @@ export default function AccountRecoveryScreen() {
     );
   }
 
+  const cardStyle = {
+    backgroundColor: theme.surface,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: theme.border,
+    padding: spacing.lg,
+    gap: spacing.md,
+  };
+
   return (
     <SafeAreaView edges={["top", "left", "right"]} style={{ flex: 1, backgroundColor: theme.canvas }}>
       <StatusBar style={resolvedTheme === "dark" ? "light" : "dark"} />
-      <ScreenHeader title="Account recovery" subtitle="Link an existing Tunisiska account" showBack />
+      <ScreenHeader
+        title={tr("Account recovery")}
+        subtitle={tr("Link an existing Tunisiska account")}
+        showBack
+      />
       <ScrollView
         contentContainerStyle={{ paddingHorizontal: spacing.gutter, paddingBottom: 48, gap: spacing.lg }}
       >
         {!isSignedIn ? (
-          <View
-            style={{
-              backgroundColor: theme.surface,
-              borderRadius: radii.lg,
-              borderWidth: 1,
-              borderColor: theme.border,
-              padding: spacing.lg,
-              gap: spacing.md,
-            }}
-          >
-            <ThemedText variant="headline">Sign in first</ThemedText>
+          <View style={cardStyle}>
+            <ThemedText variant="headline">{tr("Sign in first")}</ThemedText>
             <ThemedText variant="bodySm" tone="secondary">
-              Sign in with your new Production account. If you used Apple Hide My Email before, sign in with Apple first.
-              Then return to this screen to link your old account.
+              {tr(
+                "Sign in with your new Production account. If you used Apple Hide My Email before, sign in with Apple first. Then return to this screen to link your old account.",
+              )}
             </ThemedText>
-            <PrimaryButton label="Go to sign in" onPress={() => router.replace("/(auth)/sign-in")} />
+            <PrimaryButton label={tr("Go to sign in")} onPress={() => router.replace("/(auth)/sign-in")} />
           </View>
-        ) : statusLoading ? (
-          <View style={{ paddingVertical: spacing.xl, alignItems: "center" }}>
+        ) : (statusPhase === "loading" || statusPhase === "idle") && !status ? (
+          <View style={{ paddingVertical: spacing.xl, alignItems: "center", gap: spacing.md }}>
             <ActivityIndicator color={theme.primary} />
+            <ThemedText variant="caption" tone="secondary">
+              {tr("Loading recovery status…")}
+            </ThemedText>
+          </View>
+        ) : statusPhase === "error" && !status ? (
+          <View style={cardStyle}>
+            <ThemedText variant="headline">{tr("Recovery status is unavailable right now.")}</ThemedText>
+            <ThemedText variant="bodySm" tone="secondary">
+              {statusError || tr("Could not load recovery status.")}
+            </ThemedText>
+            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} />
           </View>
         ) : status?.linked ? (
-          <View
-            style={{
-              backgroundColor: theme.surface,
-              borderRadius: radii.lg,
-              borderWidth: 1,
-              borderColor: theme.border,
-              padding: spacing.lg,
-              gap: spacing.md,
-            }}
-          >
-            <ThemedText variant="headline">Account already linked</ThemedText>
+          <View style={cardStyle}>
+            <ThemedText variant="headline">{tr("Account already linked")}</ThemedText>
             <ThemedText variant="bodySm" tone="secondary">
-              Your current sign-in is linked to your existing Tunisiska profile and data.
+              {tr("Your current sign-in is linked to your existing Tunisiska profile and data.")}
             </ThemedText>
-            <PrimaryButton label="Go to home" onPress={() => router.replace("/")} />
+            <PrimaryButton label={tr("Go to home")} onPress={() => router.replace("/")} />
           </View>
         ) : status?.instance === "development" ? (
-          <View
-            style={{
-              backgroundColor: theme.surface,
-              borderRadius: radii.lg,
-              borderWidth: 1,
-              borderColor: theme.border,
-              padding: spacing.lg,
-              gap: spacing.md,
-            }}
-          >
-            <ThemedText variant="headline">Save a recovery code</ThemedText>
+          <View style={cardStyle}>
+            <ThemedText variant="headline">{tr("Save a recovery code")}</ThemedText>
             <ThemedText variant="bodySm" tone="secondary">
-              This code links this existing account to your new Production account after migration. Store it securely.
-              It is shown only once.
+              {tr(
+                "This code links this existing account to your new Production account after migration. Store it securely. It is shown only once.",
+              )}
             </ThemedText>
             <PrimaryButton
-              label={issuedCode ? "Create a new code" : "Create recovery code"}
+              label={issuedCode ? tr("Create a new code") : tr("Create recovery code")}
               onPress={handleIssueCode}
               loading={busy}
             />
@@ -273,7 +331,7 @@ export default function AccountRecoveryScreen() {
                   {issuedCode}
                 </ThemedText>
                 <ThemedText variant="caption" tone="secondary">
-                  Expires: {issuedExpiresAt}
+                  {`${tr("Expires:")} ${issuedExpiresAt}`}
                 </ThemedText>
                 <PressableScale
                   onPress={handleCopyCode}
@@ -287,7 +345,7 @@ export default function AccountRecoveryScreen() {
                   }}
                 >
                   <ThemedText variant="bodySm" style={{ color: theme.primary, fontWeight: "600" }}>
-                    Copy code
+                    {tr("Copy code")}
                   </ThemedText>
                 </PressableScale>
               </View>
@@ -295,19 +353,18 @@ export default function AccountRecoveryScreen() {
           </View>
         ) : status?.instance === "production" ? (
           <>
-            <View
-              style={{
-                backgroundColor: theme.surface,
-                borderRadius: radii.lg,
-                borderWidth: 1,
-                borderColor: theme.border,
-                padding: spacing.lg,
-                gap: spacing.md,
-              }}
-            >
-              <ThemedText variant="headline">I have a recovery code</ThemedText>
+            {statusPhase === "error" && statusError ? (
+              <View style={cardStyle}>
+                <ThemedText variant="bodySm" tone="secondary">
+                  {statusError}
+                </ThemedText>
+                <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} variant="secondary" />
+              </View>
+            ) : null}
+            <View style={cardStyle}>
+              <ThemedText variant="headline">{tr("I have a recovery code")}</ThemedText>
               <ThemedText variant="bodySm" tone="secondary">
-                Enter the code you saved before migration.
+                {tr("Enter the code you saved before migration.")}
               </ThemedText>
               <Input
                 value={recoveryCode}
@@ -325,33 +382,25 @@ export default function AccountRecoveryScreen() {
                   color: theme.textPrimary,
                 }}
               />
-              <PrimaryButton label="Link account" onPress={handleClaimCode} loading={busy} />
+              <PrimaryButton label={tr("Link account")} onPress={handleClaimCode} loading={busy} />
             </View>
 
-            <View
-              style={{
-                backgroundColor: theme.surface,
-                borderRadius: radii.lg,
-                borderWidth: 1,
-                borderColor: theme.border,
-                padding: spacing.lg,
-                gap: spacing.md,
-              }}
-            >
-              <ThemedText variant="headline">I do not have a recovery code</ThemedText>
+            <View style={cardStyle}>
+              <ThemedText variant="headline">{tr("I do not have a recovery code")}</ThemedText>
               <ThemedText variant="bodySm" tone="secondary">
-                Verify the old account you used before migration. Sign in to that old account in the browser. This works
-                even if you never opened the app before migration.
+                {tr(
+                  "Verify the old account you used before migration. Sign in to that old account in the browser. This works even if you never opened the app before migration.",
+                )}
               </ThemedText>
               <PrimaryButton
-                label="Verify old account in browser"
+                label={tr("Verify old account in browser")}
                 onPress={handleVerifyOldAccount}
                 loading={busy}
               />
               <Input
                 value={browserCode}
                 onChangeText={setBrowserCode}
-                placeholder="Paste verification code from browser"
+                placeholder={tr("Paste verification code from browser")}
                 autoCapitalize="none"
                 autoCorrect={false}
                 style={{
@@ -365,25 +414,18 @@ export default function AccountRecoveryScreen() {
                 }}
               />
               <PrimaryButton
-                label="Finish linking"
+                label={tr("Finish linking")}
                 onPress={() => handleCompleteBrowserCode()}
                 loading={busy}
               />
             </View>
           </>
         ) : (
-          <View
-            style={{
-              backgroundColor: theme.surface,
-              borderRadius: radii.lg,
-              borderWidth: 1,
-              borderColor: theme.border,
-              padding: spacing.lg,
-            }}
-          >
+          <View style={cardStyle}>
             <ThemedText variant="bodySm" tone="secondary">
-              Recovery status could not be loaded. Pull back and open this screen again.
+              {tr("Recovery status could not be loaded. Try again or open this screen again.")}
             </ThemedText>
+            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} />
           </View>
         )}
       </ScrollView>

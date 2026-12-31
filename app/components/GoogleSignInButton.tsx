@@ -1,6 +1,7 @@
 import React from "react";
 import { TouchableOpacity, Text, ActivityIndicator, Alert } from "react-native";
-import { useOAuth, useUser } from "@clerk/clerk-expo";
+import { useAuth, useOAuth, useUser } from "@clerk/clerk-expo";
+import { useRouter } from "expo-router";
 import { useWarmUpBrowser } from "../hooks/useWarmUpBrowser";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
@@ -12,6 +13,7 @@ import { AutoText } from "./ui/AutoText";
 import { showAlert } from "../utils/showAlert";
 import { registerForPushNotificationsAsync } from "../hooks/usePushNotifications";
 import { createNewUser } from "../hooks/useQuery";
+import { ensureServerUserProfile } from "../services/userProfileApi";
 import { nativeNotifyAPI } from "../services/nativeNotifyApi";
 import { getCanonicalUserId } from "../utils/clerkUser";
 
@@ -26,6 +28,8 @@ type Props = {
 export default function GoogleSignInButton({ setUserProfile, forceDark }: Props) {
   useWarmUpBrowser();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
+  const router = useRouter();
   const { startOAuthFlow } = useOAuth({ strategy: "oauth_google" });
   const [loading, setLoading] = React.useState(false);
 
@@ -127,6 +131,33 @@ export default function GoogleSignInButton({ setUserProfile, forceDark }: Props)
 
         if (user && user?.emailAddresses[0]?.emailAddress) {
           const canonicalId = getCanonicalUserId(user);
+          let profileReady = false;
+          try {
+            await ensureServerUserProfile(getToken);
+            profileReady = true;
+          } catch (profileError: any) {
+            console.warn("Profile ensure after Google sign-in failed:", profileError);
+            if (
+              profileError?.code === "recovery_required" ||
+              profileError?.code === "owner_assisted_required"
+            ) {
+              await showAlert(
+                "Account recovery needed",
+                profileError?.code === "recovery_required"
+                  ? "This account needs secure account recovery before it can be used. Open Account Recovery."
+                  : "This account needs owner-assisted recovery. Contact support.",
+                [
+                  {
+                    text: "Open Account Recovery",
+                    onPress: () => router.push("/recovery" as any),
+                  },
+                ],
+              );
+            } else {
+              await showAlert("Error", profileError?.message || "Could not load your profile.");
+            }
+          }
+          if (!profileReady) return;
           const token = await registerForPushNotificationsAsync();
           const data = await createNewUser({
             name: user.firstName || "",
