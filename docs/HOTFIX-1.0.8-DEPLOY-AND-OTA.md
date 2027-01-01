@@ -192,3 +192,15 @@ Verify with `npx eas-cli update:list --branch production --limit 3 --json` and o
 - **Backend Production:** deployment `dpl_3pYvL9A2d5BxMCpyxNmPuLxwhc61` (`https://tunisiska-services-32yqto8h6-alcatrazdevs-projects.vercel.app`, alias `https://tunisiska-services.vercel.app`). Production checks: `/health` 200; anonymous `/api/recovery/status` 401; anonymous `/api/auth/session` 401.
 - **OTA:** previous active 10% group `12a29347-1cc1-49bc-b1a3-1bf37a5695d6` was reverted to a rollback-to-embedded group `87f0b021-78dc-41ae-990b-01882723d563`, then the corrected OTA was published. Current Production group `8e127dd8-27c8-42ea-b653-bebdef04e4ec`, rollout **10%**, runtime `1.0.8`, platforms `android, ios`, git commit `8b7cc1e34633cf2fa4a16207fa4878b4fced261d`. Android update `01a2ce5c-cb44-781d-ac7e-3d9891611ed7`; iOS update `01a2ce5c-cb44-788e-8109-d5a5b970b1c9`. Verified with `eas update:list --branch production --json`: `rolloutPercentage: 10`, `runtimeVersion: 1.0.8`, `platforms: android, ios`.
 - **100% rollout held:** no physical iPhone is connected, so the owner must confirm the iOS update ID `01a2ce5c-cb44-788e-8109-d5a5b970b1c9` in Help & Support → Build information and complete the checklist in Section 10 before moving to 100%. No isolated iOS runtime 1.0.8 delivery exists without a new preview native build, which is out of scope.
+
+## 13. Corrected admin and recovery OTA (2027-01-01)
+
+- Commit: `377317b79e813e9330af0a5a90ff3cf01d5c5778`
+- OTA group: `ea0aad7e-22c4-47e2-9694-6fbd3a3dbf3d`
+- Runtime version: `1.0.8`
+- Platforms: iOS and Android
+- Rollout: 10%
+- iOS update ID: `01a2cf13-e09e-7925-b6cd-2460ecf2ef37`
+- Android update ID: `01a2cf13-e09e-7504-84fc-f31088586619`
+- Backend changes: none in this pass; `/api/auth/session` and `/api/recovery/status` remain authoritative.
+- Previous 10% group `8e127dd8-27c8-42ea-b653-bebdef04e4ec` was reverted to embedded base before publishing.
