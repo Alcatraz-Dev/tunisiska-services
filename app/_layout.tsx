@@ -12,6 +12,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { Platform } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { NotificationProvider } from "./context/NotificationContext";
+import { AdminAccessProvider } from "./context/AdminAccessContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { View } from "react-native";
 import { useTheme } from "./context/ThemeContext";
@@ -149,12 +150,14 @@ export default function RootLayout() {
             <SafeAreaProvider>
               <PushBootstrap />
               <LiveActivityBootstrap />
-              <Stack screenOptions={{ headerShown: false }}>
-                <Stack.Screen name="(tabs)" />
-                <Stack.Screen name="(auth)" />
-                <Stack.Screen name="recovery" />
-                <Stack.Screen name="+not-found" />
-              </Stack>
+              <AdminAccessProvider>
+                <Stack screenOptions={{ headerShown: false }}>
+                  <Stack.Screen name="(tabs)" />
+                  <Stack.Screen name="(auth)" />
+                  <Stack.Screen name="recovery" />
+                  <Stack.Screen name="+not-found" />
+                </Stack>
+              </AdminAccessProvider>
             </SafeAreaProvider>
           </NotificationProvider>
         </ThemeProvider>

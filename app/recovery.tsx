@@ -22,12 +22,12 @@ import { translateNow } from "@/app/hooks/useTranslation";
 import {
   claimRecoveryCode,
   completeLegacyVerification,
-  getRecoveryStatus,
   issueRecoveryCode,
   startLegacyVerification,
   type RecoveryApiError,
   type RecoveryStatus,
 } from "@/app/services/recoveryApi";
+import { getCachedRecoveryStatus, loadRecoveryStatus } from "@/app/services/recoveryStatusStore";
 
 type StatusPhase = "idle" | "loading" | "success" | "error";
 
@@ -80,7 +80,8 @@ export default function AccountRecoveryScreen() {
   userIdRef.current = userId;
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
-  const initialCachedStatus = userId ? recoveryStatusCache.get(userId) ?? null : null;
+  const initialCachedStatus =
+    userId ? recoveryStatusCache.get(userId) ?? getCachedRecoveryStatus(userId) ?? null : null;
   const statusRef = useRef<RecoveryStatus | null>(initialCachedStatus);
   const statusOwnerRef = useRef<string | null>(initialCachedStatus ? userId : null);
   const previousUserIdRef = useRef<string | null | undefined>(undefined);
@@ -100,7 +101,7 @@ export default function AccountRecoveryScreen() {
 
   const tr = useCallback((text: string) => translateNow(text, languageRef.current), []);
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (force = false) => {
     if (!isLoaded || isSignedIn === undefined) return;
     if (isSignedIn !== true) {
       statusRef.current = null;
@@ -118,35 +119,32 @@ export default function AccountRecoveryScreen() {
     setStatusError("");
 
     const work = (async () => {
-      const maxAttempts = STATUS_RETRY_DELAYS_MS.length + 1;
-      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        if (attempt > 0) await sleep(STATUS_RETRY_DELAYS_MS[attempt - 1]);
+      if (!mountedRef.current) return;
+      try {
+        const next = await loadRecoveryStatus(userIdRef.current, () => getTokenRef.current(), {
+          force,
+        });
         if (!mountedRef.current) return;
-        try {
-          const next = await getRecoveryStatus(() => getTokenRef.current());
-          if (!mountedRef.current) return;
-          statusRef.current = next;
-          statusOwnerRef.current = userIdRef.current;
-          if (userIdRef.current) recoveryStatusCache.set(userIdRef.current, next);
-          setStatus(next);
+        statusRef.current = next;
+        statusOwnerRef.current = userIdRef.current;
+        if (userIdRef.current) recoveryStatusCache.set(userIdRef.current, next);
+        setStatus(next);
+        setStatusPhase("success");
+        setStatusError("");
+        return;
+      } catch (error) {
+        if (!mountedRef.current) return;
+        // Keep any previously loaded status visible. A background refresh
+        // error must not replace the content or add an extra card.
+        if (statusRef.current) {
           setStatusPhase("success");
-          setStatusError("");
-          return;
-        } catch (error) {
-          if (!mountedRef.current) return;
-          if (isRetryableRecoveryError(error) && attempt < maxAttempts - 1) continue;
-          // Keep any previously loaded status visible. A background refresh
-          // error must not replace the content or add an extra card.
-          if (statusRef.current) {
-            setStatusPhase("success");
-            return;
-          }
-          const apiError = error as RecoveryApiError;
-          setStatusError(apiError?.message || tr("Could not load recovery status."));
-          setStatusPhase("error");
-          setStatus(null);
           return;
         }
+        const apiError = error as RecoveryApiError;
+        setStatusError(apiError?.message || tr("Could not load recovery status."));
+        setStatusPhase("error");
+        setStatus(null);
+        return;
       }
     })();
 
@@ -171,7 +169,7 @@ export default function AccountRecoveryScreen() {
     if (previousUserIdRef.current === userId) return;
     previousUserIdRef.current = userId;
     if (statusRef.current && statusOwnerRef.current === userId) return;
-    const cached = userId ? recoveryStatusCache.get(userId) ?? null : null;
+    const cached = userId ? recoveryStatusCache.get(userId) ?? getCachedRecoveryStatus(userId) ?? null : null;
     statusOwnerRef.current = cached ? userId : null;
     statusRef.current = cached;
     setStatus(cached);
@@ -195,7 +193,7 @@ export default function AccountRecoveryScreen() {
   // verification) and dedupe with any active request.
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active" && !authPending) void loadStatus();
+      if (nextState === "active" && !authPending) void loadStatus(true);
     });
     return () => subscription.remove();
   }, [authPending, loadStatus]);
@@ -370,7 +368,7 @@ export default function AccountRecoveryScreen() {
             <ThemedText variant="bodySm" tone="secondary">
               {statusError || tr("Could not load recovery status.")}
             </ThemedText>
-            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} />
+            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus(true)} />
           </View>
         ) : status?.linked ? (
           <View style={cardStyle}>
@@ -439,7 +437,7 @@ export default function AccountRecoveryScreen() {
                 <ThemedText variant="bodySm" tone="secondary">
                   {statusError}
                 </ThemedText>
-                <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} variant="secondary" />
+                <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus(true)} variant="secondary" />
               </View>
             ) : null}
             <View style={cardStyle}>
@@ -506,7 +504,7 @@ export default function AccountRecoveryScreen() {
             <ThemedText variant="bodySm" tone="secondary">
               {tr("Recovery status could not be loaded. Try again or open this screen again.")}
             </ThemedText>
-            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus()} />
+            <PrimaryButton label={tr("Try again")} onPress={() => void loadStatus(true)} />
           </View>
         )}
       </ScrollView>

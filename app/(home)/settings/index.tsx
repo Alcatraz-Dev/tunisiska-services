@@ -12,7 +12,7 @@ import ThemedText from "@/app/components/ui/ThemedText";
 import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, spacing } from "@/app/theme/spacing";
-import { getRecoveryStatus } from "@/app/services/recoveryApi";
+import { getCachedRecoveryStatus, loadRecoveryStatus } from "@/app/services/recoveryStatusStore";
 import { isRecoveryVisible } from "@/app/utils/recoveryVisibility";
 
 export default function SettingsScreen() {
@@ -33,14 +33,21 @@ export default function SettingsScreen() {
       return;
     }
     let cancelled = false;
+    const cached = getCachedRecoveryStatus(userId);
+    if (cached) setShowRecovery(isRecoveryVisible(cached));
+
     (async () => {
       try {
-        const status = await getRecoveryStatus(() => getTokenRef.current());
+        const status = await loadRecoveryStatus(userId, () => getTokenRef.current());
         if (!cancelled) setShowRecovery(isRecoveryVisible(status));
       } catch {
-        // If the status cannot be resolved, keep the recovery path reachable
-        // for returning users instead of hiding it permanently.
-        if (!cancelled) setShowRecovery(true);
+        // Keep the last known value when the request fails. Do not turn a
+        // temporary auth/network failure into a visible recovery entry for an
+        // account whose status was already resolved.
+        if (!cancelled) {
+          const fallback = getCachedRecoveryStatus(userId);
+          setShowRecovery(fallback ? isRecoveryVisible(fallback) : false);
+        }
       }
     })();
     return () => {
