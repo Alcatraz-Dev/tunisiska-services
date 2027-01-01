@@ -1,7 +1,7 @@
 {
   "name": "clerk-expo-quickstart",
   "main": "expo-router/entry",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "scripts": {
     "start": "concurrently \"npm run dev\" \"npm run server\"",
     "dev": "concurrently \"expo start\" \"npm run server\"",
