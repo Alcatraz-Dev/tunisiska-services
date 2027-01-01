@@ -43,6 +43,9 @@ module.exports = {
         // Photo library permission for media uploads
         NSPhotoLibraryUsageDescription:
           "This app needs access to your photo library so you can upload photos of your shipments, damaged packages, or other items related to your service bookings. For example, you may need to attach a photo to prove the condition of a package during a shipping dispute.",
+        // Contacts permission for admin customer invitations
+        NSContactsUsageDescription:
+          "This app needs access to your contacts so an administrator can choose a recipient when inviting customers to download the app.",
         // Sign in with Apple for privacy-focused authentication
         ASAuthorizationAppleIDProvider: true,
         UNUserNotificationCenter: {
@@ -94,6 +97,7 @@ module.exports = {
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION",
         "FOREGROUND_SERVICE",
+        "READ_CONTACTS",
       ],
       intentFilters: [
         {

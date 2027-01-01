@@ -18,6 +18,7 @@ const ADMIN_ROUTES = new Set([
   "admin-whatsapp",
   "admin-support",
   "admin-help-support",
+  "admin-invite-customers",
 ]);
 
 export default function ProfileLayout() {
@@ -55,6 +56,7 @@ export default function ProfileLayout() {
       <Stack.Screen name="admin-backup/index" />
       <Stack.Screen name="admin-whatsapp/index" />
       <Stack.Screen name="admin-support/index" />
+      <Stack.Screen name="admin-invite-customers/index" />
     </Stack>
   );
 }

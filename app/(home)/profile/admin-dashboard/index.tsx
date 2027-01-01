@@ -49,6 +49,7 @@ const ADMIN_SCREENS = [
   { title: "Supportkontakter", subtitle: "Kontaktuppgifter och svar", icon: "headset-outline" as const, route: "/(home)/profile/admin-support" },
   { title: "Aviseringshistorik", subtitle: "Allt som har skickats", icon: "time-outline" as const, route: "/(home)/profile/admin-history" },
   { title: "Säkerhetskopiering", subtitle: "Exportera Sanity-data", icon: "cloud-download-outline" as const, route: "/(home)/profile/admin-backup" },
+  { title: "Bjud in kunder", subtitle: "Dela appen via SMS, WhatsApp och systemdelning", icon: "person-add-outline" as const, route: "/(home)/profile/admin-invite-customers" },
 ];
 
 function metricTitle(type: string) {
