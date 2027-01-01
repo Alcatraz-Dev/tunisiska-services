@@ -995,7 +995,7 @@ const ADMIN_COPY: Record<string, Partial<Record<"en" | "sv" | "ar", string>>> = 
   "Share on WhatsApp": { en: "Share on WhatsApp", sv: "Dela på WhatsApp", ar: "مشاركة على WhatsApp" },
   "System share": { en: "System share", sv: "Systemdelning", ar: "مشاركة النظام" },
   "Copy message": { en: "Copy message", sv: "Kopiera meddelande", ar: "نسخ الرسالة" },
-  "Reset to default": { en: "Reset to default", sv: "Återställ till standard", ar: "إعادة تعيين إلى standard" },
+  "Reset to default": { en: "Reset to default", sv: "Återställ till standard", ar: "إعادة تعيين إلى الافتراضي" },
   "No phone number": { en: "No phone number", sv: "Inget telefonnummer", ar: "لا يوجد رقم هاتف" },
   "Invalid phone number": { en: "Invalid phone number", sv: "Ogiltigt telefonnummer", ar: "رقم هاتف غير صالح" },
   "SMS is not available on this device.": { en: "SMS is not available on this device.", sv: "SMS är inte tillgängligt på den här enheten.", ar: "الرسائل القصيرة غير متاحة على هذا الجهاز." },
@@ -1006,6 +1006,8 @@ const ADMIN_COPY: Record<string, Partial<Record<"en" | "sv" | "ar", string>>> = 
   "Review and confirm the message before sending.": { en: "Review and confirm the message before sending.", sv: "Granska och bekräfta meddelandet innan du skickar.", ar: "راجع الرسالة وأكّدها قبل الإرسال." },
   "Preview": { en: "Preview", sv: "Förhandsvisning", ar: "معاينة" },
   "Invite": { en: "Invite", sv: "Bjud in", ar: "دعوة" },
+  "Hi": { en: "Hi", sv: "Hej", ar: "مرحباً" },
+  "download Tunisiska Mega Services to book transport between Sweden and Tunisia.": { en: "download Tunisiska Mega Services to book transport between Sweden and Tunisia.", sv: "ladda ner Tunisiska Mega Services för att boka transport mellan Sverige och Tunisien.", ar: "قم بتنزيل Tunisiska Mega Services لحجز النقل بين السويد وتونس." },
 
   // Collections and shared admin labels
   "Add record": { en: "Add record", sv: "Lägg till post", ar: "إضافة سجل" },

@@ -46,9 +46,12 @@ const COUNTRY_CODES = [
 
 function buildDefaultMessage(name: string, platform: PlatformChoice, lang: string): string {
   const recipient = name.trim() || "";
-  const greeting = recipient ? `Hi ${recipient}, ` : "Hi, ";
-  const body =
-    "download Tunisiska Mega Services to book transport between Sweden and Tunisia.";
+  const hi = translateNow("Hi", lang);
+  const greeting = recipient ? `${hi} ${recipient}, ` : `${hi}, `;
+  const body = translateNow(
+    "download Tunisiska Mega Services to book transport between Sweden and Tunisia.",
+    lang
+  );
   const links: string[] = [];
   if (platform === "both" || platform === "ios") {
     links.push(`iPhone: ${IOS_STORE_URL}`);
