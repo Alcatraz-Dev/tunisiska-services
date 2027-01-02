@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { ActivityIndicator, View } from "react-native";
 import { Stack, useRouter, useSegments } from "expo-router";
 import { useAdminAccess } from "@/app/hooks/useAdminAccess";
+import { shouldRedirectFromAdminRoute } from "@/app/utils/adminAccessState";
 import { useThemeColors } from "@/app/theme";
 
 const ADMIN_ROUTES = new Set([
@@ -27,12 +28,16 @@ export default function ProfileLayout() {
   const colors = useThemeColors();
   const { isAdmin, loading } = useAdminAccess();
   const isAdminRoute = segments.some((segment) => ADMIN_ROUTES.has(segment));
+  const shouldRedirect = shouldRedirectFromAdminRoute(isAdminRoute, loading, isAdmin);
 
+  // The single navigation guard for admin routes. It redirects only after the
+  // server check has finished with a non-admin result; a background re-check
+  // of an admin never redirects or unmounts the screen in use.
   useEffect(() => {
-    if (isAdminRoute && !loading && !isAdmin) {
+    if (shouldRedirect) {
       router.replace("/(tabs)/profile");
     }
-  }, [isAdminRoute, loading, isAdmin, router]);
+  }, [shouldRedirect, router]);
 
   if (isAdminRoute && loading) {
     return (

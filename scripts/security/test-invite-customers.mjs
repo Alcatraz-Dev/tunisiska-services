@@ -17,6 +17,16 @@ import {
   mapContactDetails,
   normalizePhone,
 } from "../../app/utils/inviteCustomers.ts";
+import {
+  INITIAL_ADMIN_VERIFICATION,
+  adminAccessAtVerificationStart,
+  adminAccessFromServerResult,
+  adminAccessFromTransientError,
+  adminAccessWhileClerkLoads,
+  isIdentityResolved,
+  resetAdminVerification,
+  shouldRedirectFromAdminRoute,
+} from "../../app/utils/adminAccessState.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const screenSource = fs.readFileSync(
@@ -340,8 +350,98 @@ test("no automatic invitation sending on mount", () => {
 
 test("admin guard and route protection are present", () => {
   assert.ok(screenSource.includes("useAdminAccess"));
-  assert.ok(screenSource.includes('router.replace("/(tabs)/profile")'));
   assert.ok(profileLayoutSource.includes('"admin-invite-customers"'));
+  assert.ok(profileLayoutSource.includes("shouldRedirectFromAdminRoute"));
+  assert.ok(profileLayoutSource.includes('router.replace("/(tabs)/profile")'));
+});
+
+test("one navigation guard owns the redirect; the invite screen only gates content", () => {
+  assert.ok(!/router\.replace\(/.test(screenSource));
+  assert.ok(!/useRouter/.test(screenSource));
+  assert.ok(screenSource.includes("if (loading || !isAdmin)"));
+  assert.ok(profileLayoutSource.includes("shouldRedirectFromAdminRoute(isAdminRoute, loading, isAdmin)"));
+  assert.ok(profileLayoutSource.includes("if (shouldRedirect)"));
+});
+
+console.log("Admin access stability (foreground, retries, Clerk updates)");
+
+const verifiedAdmin = {
+  userId: "user_admin",
+  isAdmin: true,
+  resolvedUserId: "user_admin",
+};
+
+test("background re-check of a verified admin keeps the screen active", () => {
+  const state = adminAccessAtVerificationStart(verifiedAdmin, "user_admin");
+  assert.deepEqual(state, { isAdmin: true, loading: false, error: false });
+  assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), false);
+});
+
+test("transient network failure keeps a verified admin and never redirects", () => {
+  const state = adminAccessFromTransientError(verifiedAdmin, "user_admin");
+  assert.equal(state.isAdmin, true);
+  assert.equal(state.loading, false);
+  assert.equal(state.error, true);
+  assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), false);
+});
+
+test("definitive server non-admin revokes admin and allows the redirect", () => {
+  const state = adminAccessFromServerResult(false);
+  assert.deepEqual(state, { isAdmin: false, loading: false, error: false });
+  assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), true);
+});
+
+test("definitive server admin grants access", () => {
+  const state = adminAccessFromServerResult(true);
+  assert.deepEqual(state, { isAdmin: true, loading: false, error: false });
+  assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), false);
+});
+
+test("identity change resets the cached verification", () => {
+  const next = resetAdminVerification("user_other");
+  assert.equal(next.isAdmin, false);
+  assert.equal(isIdentityResolved(next, "user_other"), false);
+  assert.equal(isIdentityResolved(next, "user_admin"), false);
+  const state = adminAccessAtVerificationStart(next, "user_other");
+  assert.equal(state.isAdmin, false);
+  assert.equal(state.loading, true);
+});
+
+test("Clerk session reload keeps a verified admin active", () => {
+  const state = adminAccessWhileClerkLoads(verifiedAdmin, "user_admin", {
+    isAdmin: true,
+    loading: false,
+    error: false,
+  });
+  assert.equal(state.isAdmin, true);
+  assert.equal(state.loading, false);
+});
+
+test("unresolved identity with a network error waits instead of redirecting", () => {
+  const state = adminAccessFromTransientError(INITIAL_ADMIN_VERIFICATION, "user_admin");
+  assert.equal(state.isAdmin, false);
+  assert.equal(state.loading, true);
+  assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), false);
+});
+
+test("verified admin keeps admin through a start-check-transient-error-retry cycle", () => {
+  let verification = verifiedAdmin;
+  let state = adminAccessAtVerificationStart(verification, "user_admin");
+  assert.equal(state.loading, false);
+  for (let i = 0; i < 30; i += 1) {
+    state = adminAccessAtVerificationStart(verification, "user_admin");
+    assert.equal(state.isAdmin, true);
+    assert.equal(state.loading, false);
+    state = adminAccessFromTransientError(verification, "user_admin");
+    assert.equal(state.isAdmin, true);
+    assert.equal(state.loading, false);
+    assert.equal(shouldRedirectFromAdminRoute(true, state.loading, state.isAdmin), false);
+  }
+});
+
+test("non-admin routes are never redirected by the admin guard", () => {
+  assert.equal(shouldRedirectFromAdminRoute(false, false, false), false);
+  assert.equal(shouldRedirectFromAdminRoute(false, true, false), false);
 });
 
 test("error alerts are localized and never show raw error objects", () => {

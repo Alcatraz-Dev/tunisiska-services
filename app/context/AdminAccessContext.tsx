@@ -11,12 +11,21 @@ import { AppState } from "react-native";
 import { useAuth, useUser } from "@clerk/clerk-expo";
 import Constants from "expo-constants";
 import { buildClerkAuthHeaders } from "@/app/utils/clerkUser";
+import {
+  INITIAL_ADMIN_ACCESS,
+  INITIAL_ADMIN_VERIFICATION,
+  adminAccessAtVerificationStart,
+  adminAccessFromServerResult,
+  adminAccessFromSignedOut,
+  adminAccessFromTransientError,
+  adminAccessFromUnavailableAuth,
+  adminAccessWhileClerkLoads,
+  resetAdminVerification,
+  type AdminAccess,
+  type AdminVerification,
+} from "@/app/utils/adminAccessState";
 
-export type AdminAccess = {
-  isAdmin: boolean;
-  loading: boolean;
-  error: boolean;
-};
+export type { AdminAccess };
 
 type AdminAccessContextValue = AdminAccess & {
   refresh: () => void;
@@ -29,7 +38,6 @@ function getApiBaseUrl(): string {
   return (process.env.EXPO_PUBLIC_SERVER_URL || extra?.serverUrl || extra?.apiOrigin || "").replace(/\/$/, "");
 }
 
-const RETRY_DELAYS_MS = [300, 800, 1800, 3500, 7000];
 const REQUEST_TIMEOUT_MS = 10_000;
 const TOKEN_WAIT_MS = 200;
 const MAX_TOKEN_WAITS = 25;
@@ -53,24 +61,17 @@ function isRetryableStatus(status: number) {
 export function AdminAccessProvider({ children }: { children: React.ReactNode }) {
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
-  const getTokenRef = useRef(getToken);
-  getTokenRef.current = getToken;
-
   const userId = user?.id ?? null;
-  const userIdRef = useRef<string | null>(userId);
-  userIdRef.current = userId;
 
-  const [access, setAccess] = useState<AdminAccess>({
-    isAdmin: false,
-    loading: true,
-    error: false,
-  });
+  // Read live Clerk values from verify() without changing verify's identity.
+  // A changing callback used to re-run the identity reset effect on ordinary
+  // Clerk updates, which briefly reported "non-admin" and redirected.
+  const authRef = useRef({ isLoaded, isSignedIn, userId, getToken });
+  authRef.current = { isLoaded, isSignedIn, userId, getToken };
 
-  const verifiedRef = useRef<{ userId: string | null; isAdmin: boolean }>({
-    userId: null,
-    isAdmin: false,
-  });
-  const inFlightRef = useRef<Promise<void> | null>(null);
+  const [access, setAccess] = useState<AdminAccess>(INITIAL_ADMIN_ACCESS);
+  const verificationRef = useRef<AdminVerification>(INITIAL_ADMIN_VERIFICATION);
+  const inFlightRef = useRef<{ userId: string; promise: Promise<void> } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const verifyRef = useRef<() => Promise<void>>(async () => {});
@@ -92,65 +93,81 @@ export function AdminAccessProvider({ children }: { children: React.ReactNode })
   const verify = useCallback(async () => {
     if (!mountedRef.current) return;
 
-    if (!isLoaded) {
-      setAccess((previous) => ({ ...previous, loading: true }));
+    const auth = authRef.current;
+    const currentUserId = auth.userId;
+
+    // Clerk has not finished restoring the session yet. Keep a verified admin
+    // as is; the [isLoaded, isSignedIn] effect re-runs verify when ready.
+    if (!auth.isLoaded || auth.isSignedIn === undefined) {
+      setAccess((previous) =>
+        adminAccessWhileClerkLoads(verificationRef.current, currentUserId, previous),
+      );
       return;
     }
-
-    const currentUserId = userIdRef.current;
 
     if (!currentUserId) {
+      if (auth.isSignedIn === true) {
+        // Signed in, but the user object is not ready yet. Hold in place.
+        setAccess((previous) =>
+          previous.isAdmin ? previous : { ...previous, loading: true, error: false },
+        );
+        scheduleRetry(250);
+        return;
+      }
       clearRetryTimer();
-      verifiedRef.current = { userId: null, isAdmin: false };
-      setAccess({ isAdmin: false, loading: false, error: false });
+      verificationRef.current = { userId: null, isAdmin: false, resolvedUserId: null };
+      setAccess(adminAccessFromSignedOut());
       return;
     }
 
-    if (isSignedIn === false) {
+    if (auth.isSignedIn === false) {
       clearRetryTimer();
-      verifiedRef.current = { userId: currentUserId, isAdmin: false };
-      setAccess({ isAdmin: false, loading: false, error: false });
+      verificationRef.current = {
+        userId: currentUserId,
+        isAdmin: false,
+        resolvedUserId: currentUserId,
+      };
+      setAccess(adminAccessFromSignedOut());
       return;
     }
 
-    if (inFlightRef.current) return inFlightRef.current;
+    if (inFlightRef.current?.userId === currentUserId) {
+      return inFlightRef.current.promise;
+    }
 
-    const keepVerifiedAdmin =
-      verifiedRef.current.userId === currentUserId && verifiedRef.current.isAdmin;
-
-    setAccess((previous) => ({
-      isAdmin: keepVerifiedAdmin || previous.isAdmin,
-      loading: true,
-      error: false,
-    }));
+    // A resolved identity keeps its current screen state (no loading gate).
+    setAccess(adminAccessAtVerificationStart(verificationRef.current, currentUserId));
 
     const work = (async () => {
+      const isCurrentIdentity = () =>
+        mountedRef.current && authRef.current.userId === currentUserId;
+
       try {
         let headers: Record<string, string> = {};
         for (let attempt = 0; attempt < MAX_TOKEN_WAITS; attempt += 1) {
-          if (!mountedRef.current) return;
-          headers = await buildClerkAuthHeaders(() => getTokenRef.current());
+          if (!isCurrentIdentity()) return;
+          headers = await buildClerkAuthHeaders(() => authRef.current.getToken());
           if (headers.Authorization) break;
           await sleep(TOKEN_WAIT_MS);
         }
 
-        if (!mountedRef.current) return;
+        if (!isCurrentIdentity()) return;
 
         if (!headers.Authorization) {
-          // Clerk is still restoring the cached session. Keep any verified
-          // admin state and retry shortly instead of reporting non-admin.
-          setAccess((previous) => ({
-            isAdmin: verifiedRef.current.userId === currentUserId ? verifiedRef.current.isAdmin : previous.isAdmin,
-            loading: true,
-            error: false,
-          }));
+          // Clerk is still restoring the cached session. Keep the last
+          // verified admin state and retry instead of reporting non-admin.
+          setAccess((previous) =>
+            adminAccessFromUnavailableAuth(verificationRef.current, currentUserId, previous),
+          );
           scheduleRetry(500);
           return;
         }
 
         const baseUrl = getApiBaseUrl();
         if (!baseUrl) {
-          setAccess((previous) => ({ ...previous, loading: false, error: true }));
+          setAccess((previous) =>
+            adminAccessFromTransientError(verificationRef.current, currentUserId),
+          );
           scheduleRetry(3000);
           return;
         }
@@ -165,60 +182,68 @@ export function AdminAccessProvider({ children }: { children: React.ReactNode })
             signal: controller.signal,
           });
 
-          if (!mountedRef.current) return;
+          if (!isCurrentIdentity()) return;
 
           if (response.status === 401 || response.status === 403) {
-            verifiedRef.current = { userId: currentUserId, isAdmin: false };
-            setAccess({ isAdmin: false, loading: false, error: false });
+            verificationRef.current = {
+              userId: currentUserId,
+              isAdmin: false,
+              resolvedUserId: currentUserId,
+            };
+            setAccess(adminAccessFromServerResult(false));
             clearRetryTimer();
             return;
           }
 
           if (!response.ok) {
             if (isRetryableStatus(response.status)) {
-              setAccess((previous) => ({
-                isAdmin: verifiedRef.current.userId === currentUserId ? verifiedRef.current.isAdmin : previous.isAdmin,
-                loading: false,
-                error: true,
-              }));
+              setAccess((previous) =>
+                adminAccessFromTransientError(verificationRef.current, currentUserId),
+              );
               scheduleRetry(3000);
               return;
             }
-            verifiedRef.current = { userId: currentUserId, isAdmin: false };
-            setAccess({ isAdmin: false, loading: false, error: false });
+            verificationRef.current = {
+              userId: currentUserId,
+              isAdmin: false,
+              resolvedUserId: currentUserId,
+            };
+            setAccess(adminAccessFromServerResult(false));
             clearRetryTimer();
             return;
           }
 
           const payload = (await response.json().catch(() => ({}))) as { isAdmin?: boolean };
-          if (!mountedRef.current) return;
+          if (!isCurrentIdentity()) return;
 
           const isAdmin = payload?.isAdmin === true;
-          verifiedRef.current = { userId: currentUserId, isAdmin };
-          setAccess({ isAdmin, loading: false, error: false });
+          verificationRef.current = {
+            userId: currentUserId,
+            isAdmin,
+            resolvedUserId: currentUserId,
+          };
+          setAccess(adminAccessFromServerResult(isAdmin));
           clearRetryTimer();
         } finally {
           clearTimeout(timer);
         }
       } catch (error) {
-        if (!mountedRef.current) return;
+        if (!isCurrentIdentity()) return;
         console.warn("Could not verify admin access:", error);
-        setAccess((previous) => ({
-          isAdmin: verifiedRef.current.userId === currentUserId ? verifiedRef.current.isAdmin : previous.isAdmin,
-          loading: false,
-          error: true,
-        }));
+        setAccess((previous) =>
+          adminAccessFromTransientError(verificationRef.current, currentUserId),
+        );
         scheduleRetry(3000);
       }
     })();
 
-    inFlightRef.current = work;
+    inFlightRef.current = { userId: currentUserId, promise: work };
     try {
       await work;
     } finally {
-      if (inFlightRef.current === work) inFlightRef.current = null;
+      if (inFlightRef.current?.promise === work) inFlightRef.current = null;
     }
-  }, [isLoaded, isSignedIn, clearRetryTimer, scheduleRetry]);
+  }, [clearRetryTimer, scheduleRetry]);
 
   useEffect(() => {
     verifyRef.current = verify;
@@ -231,21 +256,31 @@ export function AdminAccessProvider({ children }: { children: React.ReactNode })
       mountedRef.current = false;
       clearRetryTimer();
     };
-  }, [verify]);
+  }, [verify, clearRetryTimer]);
 
-  // Reset and re-verify whenever the signed-in identity changes.
+  // Reset and re-verify only when the signed-in identity changes. Ordinary
+  // Clerk updates (token refresh, foreground resume) re-verify in place.
   useEffect(() => {
     clearRetryTimer();
-    verifiedRef.current = { userId, isAdmin: false };
-    setAccess({ isAdmin: false, loading: Boolean(userId), error: false });
-    if (userId) void verify();
+    verificationRef.current = resetAdminVerification(userId);
+    if (!userId) {
+      setAccess(adminAccessFromSignedOut());
+      return;
+    }
+    setAccess({ isAdmin: false, loading: true, error: false });
+    void verify();
   }, [userId, verify, clearRetryTimer]);
 
-  // Re-verify on foreground. Cold starts do not emit an AppState "change"
-  // event, so verify() is also called on mount above.
+  // Re-run the check when Clerk finishes loading or the signed-in state flips.
+  useEffect(() => {
+    if (!isLoaded) return;
+    void verifyRef.current();
+  }, [isLoaded, isSignedIn]);
+
+  // Re-verify on foreground without showing a gate or dropping admin access.
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active" && userIdRef.current) {
+      if (nextState === "active" && authRef.current.userId) {
         void verifyRef.current();
       }
     });

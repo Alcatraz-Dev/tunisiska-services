@@ -14,7 +14,6 @@ import {
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
-import { useRouter } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 import {
   Contact,
@@ -63,7 +62,6 @@ const CONTACT_FIELDS = [
 export default function AdminInviteCustomersScreen() {
   const theme = useThemeColors();
   const { resolvedTheme } = useTheme();
-  const router = useRouter();
   const insets = useSafeAreaInsets();
   const { language } = useLanguage();
   const { isAdmin, loading } = useAdminAccess();
@@ -91,12 +89,9 @@ export default function AdminInviteCustomersScreen() {
     []
   );
 
-  useEffect(() => {
-    if (!loading && !isAdmin) {
-      router.replace("/(tabs)/profile");
-    }
-  }, [loading, isAdmin, router]);
-
+  // Route protection lives in the profile layout's single guard. This screen
+  // only blocks its content until the server-verified admin result is ready,
+  // so a re-check can never navigate away while the admin is using it.
   const recipientName = contact ? contact.name : manualName.trim();
 
   // Keep the default message in sync with the recipient name and language
