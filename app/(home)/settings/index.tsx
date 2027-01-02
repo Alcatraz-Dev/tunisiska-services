@@ -1,7 +1,8 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { useRouter } from "expo-router";
+import { useAuth, useUser } from "@clerk/clerk-expo";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import AppIcon from "@/app/components/ui/AppIcon";
@@ -11,11 +12,48 @@ import ThemedText from "@/app/components/ui/ThemedText";
 import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, spacing } from "@/app/theme/spacing";
+import { getCachedRecoveryStatus, loadRecoveryStatus } from "@/app/services/recoveryStatusStore";
+import { isRecoveryVisible } from "@/app/utils/recoveryVisibility";
 
 export default function SettingsScreen() {
   const { resolvedTheme, theme: preference } = useTheme();
   const colors = useThemeColors();
   const router = useRouter();
+  const { isLoaded, isSignedIn, getToken } = useAuth();
+  const { user } = useUser();
+  const userId = user?.id ?? null;
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
+  const [showRecovery, setShowRecovery] = useState(false);
+
+  useEffect(() => {
+    if (!isLoaded || isSignedIn === undefined) return;
+    if (isSignedIn !== true) {
+      setShowRecovery(false);
+      return;
+    }
+    let cancelled = false;
+    const cached = getCachedRecoveryStatus(userId);
+    if (cached) setShowRecovery(isRecoveryVisible(cached));
+
+    (async () => {
+      try {
+        const status = await loadRecoveryStatus(userId, () => getTokenRef.current());
+        if (!cancelled) setShowRecovery(isRecoveryVisible(status));
+      } catch {
+        // Keep the last known value when the request fails. Do not turn a
+        // temporary auth/network failure into a visible recovery entry for an
+        // account whose status was already resolved.
+        if (!cancelled) {
+          const fallback = getCachedRecoveryStatus(userId);
+          setShowRecovery(fallback ? isRecoveryVisible(fallback) : false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, isSignedIn, userId]);
 
   const groups = [
     {
@@ -55,6 +93,16 @@ export default function SettingsScreen() {
           value: "",
           route: "/(home)/profile/personal-information",
         },
+        ...(showRecovery
+          ? [
+              {
+                icon: "key-outline" as const,
+                title: "Account recovery",
+                value: "",
+                route: "/recovery",
+              },
+            ]
+          : []),
         {
           icon: "headset-outline" as const,
           title: "Help & Support",

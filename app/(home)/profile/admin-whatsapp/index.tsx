@@ -21,7 +21,9 @@ import { useTheme } from "@/app/context/ThemeContext";
 import { useThemeColors } from "@/app/theme";
 import { radii, shadows, spacing } from "@/app/theme/spacing";
 import { currentDateLocale, formatRelativeTime } from "@/app/lib/time";
+import { useAuth } from "@clerk/clerk-expo";
 import { showAlert } from "@/app/utils/showAlert";
+import { buildClerkAuthHeaders } from "@/app/utils/clerkUser";
 
 type VerifiedNumber = { phone: string; verifiedAt?: string };
 
@@ -74,11 +76,24 @@ const GATEWAY_ADDRESS_KEY = "whatsappGatewayAddress";
  * fetch that always settles. An unreachable IP can hang for minutes, which is
  * exactly what left the panel spinning with no QR and no error.
  */
-async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 6000): Promise<T> {
+async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 6000,
+  getToken?: () => Promise<string | null>,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const authHeaders = await buildClerkAuthHeaders(getToken);
+    const response = await fetch(url, {
+      ...init,
+      headers: {
+        ...authHeaders,
+        ...(init?.headers || {}),
+      },
+      signal: controller.signal,
+    });
     const payload = await response.json().catch(() => null);
     if (!response.ok) throw new Error((payload as { error?: string })?.error || `answered ${response.status}`);
     return payload as T;
@@ -118,6 +133,12 @@ export default function AdminWhatsappScreen() {
   const theme = useThemeColors();
   const { resolvedTheme } = useTheme();
   const router = useRouter();
+  const { getToken } = useAuth();
+  const authedFetchJson = useCallback(
+    <T,>(url: string, init?: RequestInit, timeoutMs = 6000) =>
+      fetchJson<T>(url, init, timeoutMs, getToken),
+    [getToken],
+  );
 
   const [status, setStatus] = useState<GatewayStatus | null>(null);
   const [serverBase, setServerBase] = useState(serverCandidates()[0] ?? "");
@@ -149,7 +170,7 @@ export default function AdminWhatsappScreen() {
 
     const checks = await Promise.allSettled(
       bases.map(async (base) => {
-        const res = await fetchJson<GatewayStatus>(`${base}/api/whatsapp/status`, undefined, 4000);
+        const res = await authedFetchJson<GatewayStatus>(`${base}/api/whatsapp/status`, undefined, 4000);
         return { base, status: res };
       })
     );
@@ -181,7 +202,7 @@ export default function AdminWhatsappScreen() {
 
   const loadQr = useCallback(async () => {
     try {
-      const payload = await fetchJson<{ qr?: string | null }>(`${serverBase}/api/whatsapp/qr`, undefined, 5000);
+      const payload = await authedFetchJson<{ qr?: string | null }>(`${serverBase}/api/whatsapp/qr`, undefined, 5000);
       setQr(payload?.qr ?? null);
     } catch {
       /* keep the previous QR — the address section shows why it failed */
@@ -268,7 +289,7 @@ export default function AdminWhatsappScreen() {
     if (value) {
       setLoading(true);
       try {
-        const testStatus = await fetchJson<GatewayStatus>(`${value}/api/whatsapp/status`, undefined, 4000);
+        const testStatus = await authedFetchJson<GatewayStatus>(`${value}/api/whatsapp/status`, undefined, 4000);
         setStatus(testStatus);
         setServerBase(value);
         setStatusError(false);
@@ -291,7 +312,7 @@ export default function AdminWhatsappScreen() {
   // A light status check that does not touch the news list.
   const refreshStatus = useCallback(async () => {
     try {
-      setStatus(await fetchJson<GatewayStatus>(`${serverBase}/api/whatsapp/status`, undefined, 5000));
+      setStatus(await authedFetchJson<GatewayStatus>(`${serverBase}/api/whatsapp/status`, undefined, 5000));
     } catch {
       /* keep the previous state */
     }
@@ -356,7 +377,7 @@ export default function AdminWhatsappScreen() {
     }
     setPairBusy(true);
     try {
-      const payload = await fetchJson<{ code: string }>(`${serverBase}/api/whatsapp/pair`, {
+      const payload = await authedFetchJson<{ code: string }>(`${serverBase}/api/whatsapp/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone: trimmed }),
@@ -390,7 +411,7 @@ export default function AdminWhatsappScreen() {
         style: "destructive",
         onPress: async () => {
           try {
-            await fetchJson(`${serverBase}/api/whatsapp/logout`, { method: "POST" });
+            await authedFetchJson(`${serverBase}/api/whatsapp/logout`, { method: "POST" });
             setPairCode(null);
             await load();
           } catch {
@@ -413,7 +434,7 @@ export default function AdminWhatsappScreen() {
     try {
       if (serverBase) {
         try {
-          await fetchJson<{ phone: string }>(`${serverBase}/api/whatsapp/numbers`, {
+          await authedFetchJson<{ phone: string }>(`${serverBase}/api/whatsapp/numbers`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ phone: trimmed }),
@@ -448,7 +469,7 @@ export default function AdminWhatsappScreen() {
     try {
       if (serverBase) {
         try {
-          await fetchJson(`${serverBase}/api/whatsapp/settings`, {
+          await authedFetchJson(`${serverBase}/api/whatsapp/settings`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ allowAll: value }),
@@ -482,7 +503,7 @@ export default function AdminWhatsappScreen() {
             try {
               if (serverBase) {
                 try {
-                  await fetchJson(`${serverBase}/api/whatsapp/numbers/${number.phone}`, { method: "DELETE" });
+                  await authedFetchJson(`${serverBase}/api/whatsapp/numbers/${number.phone}`, { method: "DELETE" });
                 } catch {}
               }
               const digits = number.phone.replace(/[^0-9]/g, "");

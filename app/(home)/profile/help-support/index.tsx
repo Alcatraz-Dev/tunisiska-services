@@ -5,6 +5,8 @@ import { Ionicons } from "@expo/vector-icons";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import * as Clipboard from "expo-clipboard";
+import Constants from "expo-constants";
+import * as Updates from "expo-updates";
 
 import AppIcon from "@/app/components/ui/AppIcon";
 import Badge from "@/app/components/ui/Badge";
@@ -72,6 +74,32 @@ export default function HelpSupportScreen() {
   useEffect(() => {
     void fetchSupportData();
   }, [fetchSupportData]);
+
+  const appVersion = Constants.expoConfig?.version || "unknown";
+  const buildNumber =
+    Platform.OS === "ios"
+      ? Constants.expoConfig?.ios?.buildNumber
+      : Constants.expoConfig?.android?.versionCode;
+  const runtimeVersion = Updates.runtimeVersion || "unknown";
+  const updateChannel = Updates.channel || "unknown";
+  const updateId = Updates.updateId || "embedded";
+  const updateCreatedAt = Updates.createdAt
+    ? new Date(Updates.createdAt).toISOString()
+    : "embedded";
+  const launchType = Updates.isEmbeddedLaunch ? "Embedded bundle" : "OTA update";
+  const buildInfoText = [
+    `App version: ${appVersion} (build ${buildNumber ?? "unknown"})`,
+    `Runtime version: ${runtimeVersion}`,
+    `Channel: ${updateChannel}`,
+    `OTA update ID: ${updateId}`,
+    `OTA published: ${updateCreatedAt}`,
+    `Launch type: ${launchType}`,
+  ].join("\n");
+
+  const copyBuildInfo = useCallback(async () => {
+    await Clipboard.setStringAsync(buildInfoText);
+    await showAlert("Copied", "Build information has been copied.");
+  }, [buildInfoText]);
 
   const supportEmail = supportData?.email || DEFAULT_SUPPORT_EMAIL;
   const supportPhone = supportData?.phone || DEFAULT_SUPPORT_PHONE;
@@ -541,6 +569,61 @@ export default function HelpSupportScreen() {
             </View>
           </View>
         ) : null}
+
+        {/* BUILD INFORMATION: read and copy the exact OTA update ID on device */}
+        <View
+          style={{
+            marginTop: spacing.lg,
+            backgroundColor: theme.surface,
+            borderRadius: radii.lg,
+            borderWidth: 1,
+            borderColor: theme.border,
+            padding: spacing.md,
+            gap: spacing.xs,
+            ...shadows.sm,
+          }}
+        >
+          <ThemedText variant="headline">Build information</ThemedText>
+          <ThemedText variant="caption" tone="secondary">
+            Use this to verify the exact update running on this device.
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary">
+            {`App version: ${appVersion} (build ${buildNumber ?? "unknown"})`}
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary">
+            {`Runtime version: ${runtimeVersion}`}
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary">
+            {`Channel: ${updateChannel}`}
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary">
+            {`Launch type: ${launchType}`}
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary" selectable>
+            {`OTA update ID: ${updateId}`}
+          </ThemedText>
+          <ThemedText variant="caption" tone="secondary" selectable>
+            {`OTA published: ${updateCreatedAt}`}
+          </ThemedText>
+          <PressableScale
+            onPress={() => void copyBuildInfo()}
+            haptic="light"
+            accessibilityRole="button"
+            accessibilityLabel="Copy build information"
+            style={{
+              marginTop: spacing.xs,
+              borderWidth: 1,
+              borderColor: theme.border,
+              borderRadius: radii.md,
+              paddingVertical: spacing.sm,
+              alignItems: "center",
+            }}
+          >
+            <ThemedText variant="bodySm" style={{ color: theme.primary, fontWeight: "600" }}>
+              Copy build information
+            </ThemedText>
+          </PressableScale>
+        </View>
       </ScrollView>
     </SafeAreaView>
   );

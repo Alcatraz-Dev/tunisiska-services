@@ -8,6 +8,7 @@ import { useTheme } from "../../../context/ThemeContext";
 import { useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useUser, useClerk } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
 import { AutoText } from "@/app/components/ui/AutoText";
 import Input from "@/app/components/ui/Input";
 import { showAlert } from "@/app/utils/showAlert";
@@ -62,6 +63,7 @@ export default function AddFriendScreen() {
   const router = useRouter();
   const { user } = useUser();
   const { client } = useClerk();
+  const canonicalId = getCanonicalUserId(user);
 
   const [activeTab, setActiveTab] = useState<"friends" | "requests">("friends");
   const [refreshKey, setRefreshKey] = useState(0);
@@ -82,57 +84,46 @@ export default function AddFriendScreen() {
   // Load user's current points from Sanity on component mount
   React.useEffect(() => {
     const loadUserPoints = async () => {
-      if (user?.id) {
+      if (user && canonicalId) {
         try {
           const { client } = await import("@/sanityClient");
           const userDoc = await client.fetch(
-            `*[_type == "users" && clerkId == $clerkId][0]`,
-            { clerkId: user.id }
+            `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+            { clerkId: canonicalId, prodId: user.id }
           );
           const sanityPoints = userDoc?.points || 0;
           setCurrentUserPoints(sanityPoints);
-
-          // Sync Clerk metadata with Sanity points
-          const metadataPoints = (user.unsafeMetadata as any)?.points || 0;
-          if (metadataPoints !== sanityPoints) {
-            await user.update({
-              unsafeMetadata: {
-                ...(user.unsafeMetadata as any),
-                points: sanityPoints,
-              },
-            });
-          }
         } catch (error) {
           console.error("Error loading user points from Sanity:", error);
-          // Fallback to metadata
           setCurrentUserPoints((user?.unsafeMetadata as any)?.points || 0);
         }
       }
     };
 
     loadUserPoints();
-  }, [user?.id]);
+  }, [canonicalId, user?.id]);
 
   // Filter incoming requests (requests sent TO current user)
   const incomingRequests = currentFriendRequests.filter(
     (request: FriendRequest) =>
-      request.toUserId === user?.id && request.status === "pending"
+      request.toUserId === canonicalId && request.status === "pending"
   );
 
   // Filter outgoing requests (requests sent BY current user)
   const outgoingRequests = currentFriendRequests.filter(
     (request: FriendRequest) =>
-      request.fromUserId === user?.id && request.status === "pending"
+      request.fromUserId === canonicalId && request.status === "pending"
   );
 
   // Friend data is now loaded from Sanity and stored in state (no longer using Clerk metadata to prevent size limits)
 
   const loadFriendRequestsFromSanity = async () => {
     try {
+      if (!canonicalId) return;
       const { client } = await import("@/sanityClient");
       const requests = await client.fetch(
         `*[_type == "friendRequest" && (fromUserId == $userId || toUserId == $userId)] | order(createdAt desc)`,
-        { userId: user?.id }
+        { userId: canonicalId }
       );
 
       // Get sender and receiver information for each request
@@ -173,18 +164,19 @@ export default function AddFriendScreen() {
   // Load friends from Sanity
   const loadFriendsFromSanity = async () => {
     try {
+      if (!canonicalId) return;
       const { client } = await import("@/sanityClient");
 
       // Find all accepted friend requests where current user is involved
       const friendRequests = await client.fetch(
         `*[_type == "friendRequest" && status == "accepted" && (fromUserId == $userId || toUserId == $userId)]`,
-        { userId: user?.id }
+        { userId: canonicalId }
       );
 
       // Extract friend information from accepted requests
       const friends = await Promise.all(
         friendRequests.map(async (req: any) => {
-          const isFromUser = req.fromUserId === user?.id;
+          const isFromUser = req.fromUserId === canonicalId;
           const friendClerkId = isFromUser ? req.toUserId : req.fromUserId;
           const friendName = isFromUser ? req.toUserName : req.fromUserName;
           const friendImageUrl = isFromUser
@@ -210,7 +202,7 @@ export default function AddFriendScreen() {
 
   // Load friend requests and friends on component mount and periodically
   React.useEffect(() => {
-    if (user?.id) {
+    if (canonicalId) {
       loadFriendRequestsFromSanity();
       loadFriendsFromSanity();
 
@@ -222,7 +214,7 @@ export default function AddFriendScreen() {
 
       return () => clearInterval(interval);
     }
-  }, [user?.id]);
+  }, [canonicalId]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pulse.value }],
@@ -257,7 +249,7 @@ export default function AddFriendScreen() {
     // Check if request already sent
     const existingRequest = currentFriendRequests.find(
       (req) =>
-        req.fromUserId === user?.id &&
+        req.fromUserId === canonicalId &&
         req.toUserId === friendValue &&
         req.status === "pending"
     );
@@ -271,7 +263,7 @@ export default function AddFriendScreen() {
     }
 
     // Prevent adding yourself
-    if (friendValue === user?.id) {
+    if (friendValue === canonicalId || friendValue === user?.id) {
       showAlert("Fel", "Du kan inte lägga till dig själv som vän");
       return;
     }
@@ -286,11 +278,11 @@ export default function AddFriendScreen() {
 
       const friendRequestData = {
         _type: "friendRequest",
-        fromUserId: user?.id || "",
+        fromUserId: canonicalId || "",
         fromUserName:
-          user?.fullName || user?.firstName || `User ${user?.id?.slice(-8)}`,
+          user?.fullName || user?.firstName || `User ${canonicalId?.slice(-8)}`,
         fromUserImageUrl: user?.imageUrl || null,
-        fromUserPoints: (user?.unsafeMetadata as any)?.points || 0,
+        fromUserPoints: currentUserPoints,
         toUserId: friendValue,
         pointsToTransfer: 0, // Will be set when sending points
         status: "pending",
@@ -304,9 +296,9 @@ export default function AddFriendScreen() {
       // Update local metadata with the new request
       const friendRequest: FriendRequest = {
         id: result._id,
-        fromUserId: user?.id || "",
+        fromUserId: canonicalId || "",
         fromUserName:
-          user?.fullName || user?.firstName || `User ${user?.id?.slice(-8)}`,
+          user?.fullName || user?.firstName || `User ${canonicalId?.slice(-8)}`,
         fromUserImageUrl: user?.imageUrl || undefined,
         fromUserPoints: currentUserPoints,
         toUserId: friendValue,
@@ -353,82 +345,14 @@ export default function AddFriendScreen() {
         .set({
           status: "accepted",
           toUserName:
-            user?.fullName || user?.firstName || `User ${user?.id?.slice(-8)}`,
+            user?.fullName || user?.firstName || `User ${canonicalId?.slice(-8)}`,
           toUserImageUrl: user?.imageUrl || null,
           updatedAt: new Date().toISOString(),
         })
         .commit();
 
-      // Award points based on pointsToTransfer field
-      const pointsToAward = request.pointsToTransfer || 0;
-
-      if (pointsToAward > 0) {
-        // Get current points from Sanity (source of truth)
-        const currentPoints = currentUserPoints;
-
-        // Add the points to transfer to user's points
-        const newPoints = currentPoints + pointsToAward;
-
-        // Update Clerk metadata with new total points
-        await user?.update({
-          unsafeMetadata: {
-            ...(user?.unsafeMetadata as any),
-            points: newPoints,
-          },
-        });
-
-        // Update points in Sanity
-        const userDoc = await client.fetch(
-          `*[_type == "users" && clerkId == $clerkId][0]`,
-          { clerkId: user.id }
-        );
-
-        if (userDoc) {
-          await client.patch(userDoc._id).set({ points: newPoints }).commit();
-        }
-
-        // Update points in Sanity for the user
-        const userData = await client.fetch(
-          `*[_type == "users" && clerkId == $userClerkId][0]`,
-          { userClerkId: user.id }
-        );
-
-        if (userData) {
-          await client.patch(userData._id).set({ points: newPoints }).commit();
-        } else {
-          // Create user document in Sanity if it doesn't exist
-          await client.create({
-            _type: "users",
-            clerkId: user.id,
-            email: user.primaryEmailAddress?.emailAddress || "",
-            points: newPoints,
-          });
-        }
-
-        console.log(
-          `✅ Points updated: ${currentPoints} -> ${newPoints} (+${pointsToAward} from ${request.fromUserName})`
-        );
-
-        // Add transaction record (limit transactions to prevent size issues)
-        const transactions = (user?.unsafeMetadata as any)?.transactions || [];
-        transactions.unshift({
-          id: `friend_points_${Date.now()}`,
-          type: "earned",
-          points: pointsToAward,
-          description: `Mottagit poäng från ${request.fromUserName}`,
-          date: new Date().toISOString(),
-        });
-
-        // Keep only the last 50 transactions
-        const limitedTransactions = transactions.slice(0, 50);
-
-        await user?.update({
-          unsafeMetadata: {
-            ...(user?.unsafeMetadata as any),
-            transactions: limitedTransactions,
-          },
-        });
-      }
+      // Points are server-controlled. Accepting a request only changes the
+      // friendship status; point transfers use the authenticated wallet API.
 
       // Add friend to user's friends list (update state instead of metadata)
       const newFriend: Friend = {
@@ -449,13 +373,9 @@ export default function AddFriendScreen() {
         )
       );
 
-      const pointsMessage =
-        pointsToAward > 0
-          ? `Du har fått ${pointsToAward} poäng från ${request.fromUserName}! `
-          : "";
       showAlert(
         "Vänförfrågan accepterad!",
-        `${pointsMessage}Du och ${request.fromUserName} är nu vänner!`
+        `Du och ${request.fromUserName} är nu vänner!`
       );
 
       // Trigger re-render to update counts
@@ -778,7 +698,7 @@ export default function AddFriendScreen() {
                                               await client.fetch(
                                                 `*[_type == "friendRequest" && status == "accepted" && ((fromUserId == $userId && toUserId == $friendId) || (fromUserId == $friendId && toUserId == $userId))][0]`,
                                                 {
-                                                  userId: user?.id,
+                                                  userId: canonicalId,
                                                   friendId: friend.clerkId,
                                                 }
                                               );

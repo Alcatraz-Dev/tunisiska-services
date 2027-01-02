@@ -166,6 +166,10 @@ export class NativeNotifyAPI {
       appId: this.appId,
       appToken: this.appToken,
       title: payload.title,
+      // Native Notify requires `message` for indie notifications. It accepts
+      // `body` as an alias, but sending only `body` returns HTTP 400
+      // "message is required". Keep both keys so older and newer endpoints agree.
+      message: payload.message,
       body: payload.message,
       dateSent: new Date().toISOString(),
       pushData: JSON.stringify(payload.pushData || {}),

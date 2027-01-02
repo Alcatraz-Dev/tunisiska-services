@@ -11,26 +11,25 @@ import { radii, shadows, spacing } from "@/app/theme/spacing";
 import * as FileSystem from "expo-file-system/legacy";
 import { shareAsync } from "expo-sharing";
 import { showAlert } from "@/app/utils/showAlert";
+import { useAuth } from "@clerk/clerk-expo";
+import { getServerURL } from "@/app/config/stripe";
 
 export default function AdminBackupScreen() {
   const theme = useThemeColors();
+  const { getToken } = useAuth();
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState("");
 
   const handleExportData = async () => {
-    const projectId = process.env.EXPO_PUBLIC_SANITY_PROJECT_ID;
-    const dataset = process.env.EXPO_PUBLIC_SANITY_DATASET;
-    const token = process.env.EXPO_PUBLIC_SANITY_TOKEN;
-    if (!projectId || !dataset) {
-      showAlert("Export unavailable", "Sanity project settings are missing from this build.");
-      return;
-    }
-
     try {
       setIsExporting(true);
       setExportProgress("Preparing your export…");
-      const response = await fetch(`https://${projectId}.api.sanity.io/v2021-06-07/data/export/${dataset}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      // The server checks the Clerk session and administrator role before it
+      // signs the Sanity export with the server-only token.
+      const sessionToken = await getToken();
+      const baseUrl = getServerURL().replace(/\/$/, "");
+      const response = await fetch(`${baseUrl}/sanity/export`, {
+        headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
       });
       if (!response.ok) throw new Error(`Export failed (${response.status}).`);
 

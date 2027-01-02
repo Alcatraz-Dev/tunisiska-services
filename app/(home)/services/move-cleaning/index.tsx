@@ -23,7 +23,18 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useTheme } from "@/app/context/ThemeContext";
 import { spacing } from "@/app/theme/spacing";
-import { getClerkProfileFields } from "@/app/utils/clerkUser";
+import { getClerkProfileFields, getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
+import { useWalletBalance } from "@/app/hooks/useWalletBalance";
+import {
+  clampCombinedPoints,
+  createBookingIdempotencyKey,
+  getBookingDisplayTotal,
+  getPointsUsedForPayment,
+  pointsForSek,
+  sekForPoints,
+} from "@/app/utils/bookingPoints";
+import { showPointsPaymentError } from "@/app/utils/pointsAlerts";
 import MoveCategoryCheckbox from "@/app/components/MoveCategoryCheckbox";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -32,9 +43,10 @@ import PrimaryButton from "@/app/components/ui/PrimaryButton";
 import { AutoText } from "@/app/components/ui/AutoText";
 import Input from "@/app/components/ui/Input";
 import { showAlert } from "@/app/utils/showAlert";
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
 import { MoveCleaningOrderService } from "@/app/services/moveCleaningOrderService";
 import PaymentStripeJS from "@/app/components/PaymentStripeJS";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 import { currentDateLocale } from "@/app/lib/time";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { translateNow } from "@/app/hooks/useTranslation";
@@ -46,6 +58,8 @@ export default function MoveCleaning() {
   const { language } = useLanguage();
   const isDark = resolvedTheme === "dark";
   const { user } = useUser();
+  const { getToken } = useAuth();
+  const canonicalId = getCanonicalUserId(user);
 
   // Customer info
   const [customerName, setCustomerName] = useState("");
@@ -73,25 +87,28 @@ export default function MoveCleaning() {
 
   // Pricing and payment
   const [estimatedPrice, setEstimatedPrice] = useState(0);
-  const [userPoints, setUserPoints] = useState(0);
   const [pointsToUse, setPointsToUse] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState<'stripe' | 'points' | 'combined' | 'cash'>('cash');
   const [isLoading, setIsLoading] = useState(false);
   const [notes, setNotes] = useState("");
+  const {
+    points: walletPoints,
+    setPoints: setWalletPoints,
+    refresh: refreshWallet,
+  } = useWalletBalance();
 
   const router = useRouter();
 
-  // Pre-fill user information from Clerk
+  // Pre-fill user information from Clerk; the wallet hook loads the
+  // authoritative server balance.
   useEffect(() => {
     if (user) {
       const { fullName, phoneNumber } = getClerkProfileFields(user);
       const emailAddress = user.primaryEmailAddress?.emailAddress || "";
-      const userPoints = (user.unsafeMetadata as any)?.points || 0;
 
       if (fullName && !customerName) setCustomerName(fullName);
       if (phoneNumber && !customerPhone) setCustomerPhone(phoneNumber);
       if (emailAddress && !customerEmail) setCustomerEmail(emailAddress);
-      setUserPoints(userPoints);
     }
   }, [user]);
 
@@ -126,147 +143,73 @@ export default function MoveCleaning() {
   };
 
   const handlePointsChange = (points: string) => {
-    const pointsNum = parseInt(points) || 0;
-    const maxPoints = Math.min(userPoints, estimatedPrice * 10); // Assuming 1 SEK = 10 points
-    setPointsToUse(Math.min(pointsNum, maxPoints));
+    const pointsNum = parseInt(points, 10) || 0;
+    setPointsToUse(clampCombinedPoints(pointsNum, estimatedPrice, walletPoints));
   };
 
-  // Real payment processing function
-  const processPayment = async (method: string, amount: number): Promise<boolean> => {
-    console.log(`Processing ${method} payment for ${amount} SEK`);
+  const getFinalPrice = () =>
+    getBookingDisplayTotal(paymentMethod, estimatedPrice, pointsToUse);
 
-    if (method === 'cash') {
-      // Cash payment - no processing needed, payment collected by driver
-      return true;
-    }
-
-    if (method === 'points') {
-      // Points payment - deduct from user points
-      // Assuming 1 point = 0.1 SEK, so amount * 10 points needed
-      const pointsNeeded = amount * 10;
-      console.log(`Deducting ${pointsNeeded} points from user`);
-
-      try {
-        // Use the user from the component state (already available)
-        if (!user) {
-          throw new Error('User not authenticated');
-        }
-
-        const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-        if (currentPoints < pointsNeeded) {
-          showAlert(translateNow("Not enough points", language), translateNow("You have {have} points but need {need} points for this payment. Would you like to top up?", language).replace("{have}", String(currentPoints)).replace("{need}", String(pointsNeeded)), [
-            { text: translateNow("Cancel", language), style: "cancel" },
-            {
-              text: translateNow("Top up points", language),
-              onPress: () => {
-                // router.push("/profile/wallet");
-              }
-            }
-          ]);
-          return false;
-        }
-
-        // Update user points in Clerk
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsNeeded
-          }
-        });
-
-        // Update local state
-        setUserPoints(currentPoints - pointsNeeded);
-
-        console.log(`Points payment successful: ${pointsNeeded} points deducted`);
-        return true;
-      } catch (error) {
-        console.error('Points payment failed:', error);
-        return false;
-      }
-    }
-
-    if (method === 'combined') {
-      // Combined payment - calculate points and remaining amount for Stripe
-      const maxPointsValue = Math.min(amount * 0.5, 100); // Max 50% or 100 SEK with points
-      const pointsToUse = Math.min(maxPointsValue * 10, 1000); // Max 1000 points
-      const pointsValue = pointsToUse / 10;
-      const remainingAmount = amount - pointsValue;
-
-      console.log(`Combined payment: ${pointsValue} SEK with points, ${remainingAmount} SEK with Stripe`);
-
-      // First deduct points
-      try {
-        if (!user) {
-          throw new Error('User not authenticated');
-        }
-
-        const currentPoints = (user.unsafeMetadata as any)?.points || 0;
-
-        if (currentPoints < pointsToUse) {
-          showAlert(translateNow("Not enough points", language), translateNow("You have {have} points but need {need} points for this payment. Would you like to top up?", language).replace("{have}", String(currentPoints)).replace("{need}", String(pointsToUse)), [
-            { text: translateNow("Cancel", language), style: "cancel" },
-            {
-              text: translateNow("Top up points", language),
-              onPress: () => {
-                // router.push("/profile/wallet");
-              }
-            }
-          ]);
-          return false;
-        }
-
-        // Deduct points first
-        await user.update({
-          unsafeMetadata: {
-            ...user.unsafeMetadata,
-            points: currentPoints - pointsToUse
-          }
-        });
-
-        console.log(`Points deducted: ${pointsToUse} points`);
-
-        // Then process Stripe payment for remaining amount
-        if (remainingAmount > 0) {
-          const stripeSuccess = await processPayment('stripe', remainingAmount);
-          if (!stripeSuccess) {
-            // Refund points if Stripe fails
-            await user.update({
-              unsafeMetadata: {
-                ...user.unsafeMetadata,
-                points: ((user.unsafeMetadata as any)?.points || 0) + pointsToUse
-              }
-            });
-            return false;
-          }
-        }
-
-        return true;
-      } catch (error) {
-        console.error('Combined payment failed:', error);
-        return false;
-      }
-    }
-
-    if (method === 'stripe') {
-      if (Platform.OS === 'web') {
-        console.log('Stripe payment not available on web');
-        return false;
-      }
-      // Stripe removed - simulate payment success for native
-      console.log('Stripe payment simulated for amount:', amount);
-      return true;
-    }
-
-    return false;
+  type PaymentResult = {
+    success: boolean;
+    pointsSpent?: number;
+    spendTransactionId?: string;
+    errorShown?: boolean;
   };
 
-  const getFinalPrice = () => {
-    const pointsValue = pointsToUse / 10; // Convert points to SEK
-    return Math.max(0, estimatedPrice - pointsValue);
+  const processPointsPayment = async (
+    method: "points" | "combined",
+    amount: number,
+  ): Promise<PaymentResult> => {
+    if (!user) {
+      showAlert("Error", "You must be signed in to book.");
+      return { success: false, errorShown: true };
+    }
+
+    const pointsNeeded =
+      method === "points"
+        ? pointsForSek(amount)
+        : clampCombinedPoints(pointsToUse, amount, walletPoints);
+    if (method === "combined" && pointsNeeded <= 0) {
+      showAlert("Error", "Enter the points you want to use for this payment.");
+      return { success: false, errorShown: true };
+    }
+    const idempotencyKey = createBookingIdempotencyKey(
+      method === "points" ? "move_cleaning_spend" : "move_cleaning_combined_spend",
+    );
+
+    try {
+      const spendRes = await pointsApi.spendPoints(
+        getToken,
+        pointsNeeded,
+        method === "points"
+          ? "Flytt & städning med poäng"
+          : "Flytt & städning (delbetalning med poäng)",
+        {
+          idempotencyKey,
+          amountSek: amount,
+          mode: method === "points" ? "full" : "partial",
+        },
+      );
+      setWalletPoints(spendRes.points);
+      await user.reload().catch(() => {});
+      return {
+        success: true,
+        pointsSpent: pointsNeeded,
+        spendTransactionId: spendRes.transaction.id,
+      };
+    } catch (error) {
+      console.error("Points payment failed:", error);
+      const shown = showPointsPaymentError(error, language, pointsNeeded);
+      await refreshWallet();
+      if (!shown) {
+        showAlert("Payment failed", "Payment could not be completed. Please try again.");
+      }
+      return { success: false, errorShown: true };
+    }
   };
 
-  const createMoveCleaningOrder = async () => {
+  const createMoveCleaningOrder = async (skipPaymentCheck = false) => {
     // Required field validation
     if (!customerName.trim()) {
       showAlert("Error", "Name is required.");
@@ -311,8 +254,42 @@ export default function MoveCleaning() {
       return;
     }
 
+    let paymentResult: PaymentResult = { success: true };
+
+    const rollbackPoints = async () => {
+      if (!paymentResult.spendTransactionId || !paymentResult.pointsSpent) return true;
+      try {
+        const refundRes = await pointsApi.refundPoints(
+          getToken,
+          paymentResult.pointsSpent,
+          "Återbetalning efter misslyckad bokning",
+          {
+            idempotencyKey: createBookingIdempotencyKey("move_cleaning_refund"),
+            originalTransactionId: paymentResult.spendTransactionId,
+          },
+        );
+        setWalletPoints(refundRes.points);
+        await refreshWallet();
+        return true;
+      } catch (refundError) {
+        console.error("Points rollback failed:", refundError);
+        await refreshWallet();
+        return false;
+      }
+    };
+
     try {
       setIsLoading(true);
+
+      // Points-only payments are charged before the order is created. Combined
+      // payments arrive here after the card part succeeds (skipPaymentCheck).
+      if (paymentMethod === "points" || (paymentMethod === "combined" && skipPaymentCheck)) {
+        paymentResult = await processPointsPayment(paymentMethod, estimatedPrice);
+        if (!paymentResult.success) {
+          setIsLoading(false);
+          return;
+        }
+      }
 
       const scheduledDateTime = new Date(
         date.getFullYear(),
@@ -322,8 +299,12 @@ export default function MoveCleaning() {
         time.getMinutes()
       ).toISOString();
 
+      const pointsUsedForOrder =
+        paymentResult.pointsSpent ??
+        getPointsUsedForPayment(paymentMethod, estimatedPrice, pointsToUse);
+
       const orderData = {
-        userId: user?.id!,
+        userId: canonicalId,
         customerInfo: {
           name: customerName,
           phone: customerPhone,
@@ -339,26 +320,12 @@ export default function MoveCleaning() {
         cleaningAreas,
         cleaningIntensity,
         cleaningSupplies,
-        totalPrice: estimatedPrice,
-        pointsUsed: pointsToUse,
+        totalPrice: getFinalPrice(),
+        pointsUsed: pointsUsedForOrder,
         paymentMethod,
         notes,
         specialRequirements: notes,
       };
-
-      // Handle payment processing based on method
-      if (paymentMethod !== 'cash') {
-        // For non-cash payments, process payment before creating order
-        console.log(`Processing ${paymentMethod} payment for ${estimatedPrice} SEK`);
-        const paymentSuccess = await processPayment(paymentMethod, estimatedPrice);
-        if (!paymentSuccess) {
-          showAlert("Payment failed", "Payment could not be completed. Please try again.");
-          setIsLoading(false);
-          return;
-        }
-        console.log(`${paymentMethod} payment successful`);
-      }
-      // For cash payment, no processing needed - payment will be collected by driver
 
       // For cash payment or points-only payment, create order directly
       const result = await MoveCleaningOrderService.createMoveCleaningOrder(orderData);
@@ -368,15 +335,23 @@ export default function MoveCleaning() {
         await MoveCleaningOrderService.sendOrderConfirmationNotification(orderData.userId, orderData);
         showAlert(
           'Order created! 🎉',
-          `Your move & cleaning has been booked.\\n\\nOrder number: ${result.order._id}\\nTotal: ${estimatedPrice} SEK\\nPoints used: ${pointsToUse}`
+          `Your move & cleaning has been booked.\\n\\nOrder number: ${result.order._id}\\nTotal: ${estimatedPrice} SEK\\nPoints used: ${pointsUsedForOrder}`
         );
         router.back();
       } else {
-        showAlert('Error', result.error || 'Could not create order');
+        const refunded = await rollbackPoints();
+        showAlert(
+          'Error',
+          `${result.error || 'Could not create order'}${refunded ? '' : ' Points refund is pending. Please contact support.'}`
+        );
       }
     } catch (error: any) {
       console.error('Error creating move cleaning order:', error);
-      showAlert('Error', error.message || 'Could not create order');
+      const refunded = await rollbackPoints();
+      showAlert(
+        'Error',
+        `${error?.message || 'Could not create order'}${refunded ? '' : ' Points refund is pending. Please contact support.'}`
+      );
     } finally {
       setIsLoading(false);
     }
@@ -587,9 +562,10 @@ export default function MoveCleaning() {
               <PaymentMethodPicker
                 value={paymentMethod}
                 onChange={setPaymentMethod}
-                points={userPoints}
+                points={walletPoints}
                 pointsUsed={pointsToUse}
                 onPointsChange={(value) => handlePointsChange(String(value))}
+                requiredPoints={pointsForSek(estimatedPrice)}
                 cashLabel="Cash on moving day"
                 cashHint="Pay the movers when the job is done"
                 cardHint="Pay securely by card now"
@@ -619,7 +595,7 @@ export default function MoveCleaning() {
               }}
               disabled={!customerName.trim() || !customerPhone.trim() || !pickup.trim() || !dropoff.trim() || !numPersons.trim() || parseInt(numPersons) < 1 || !numItems.trim() || parseInt(numItems) < 1 || selectedCategories.length === 0 || cleaningAreas.length === 0}
               onPaymentSuccess={async (purchasedPoints: number, amountPaid: number) => {
-                await createMoveCleaningOrder();
+                await createMoveCleaningOrder(true);
               }}
             />
           ) : (

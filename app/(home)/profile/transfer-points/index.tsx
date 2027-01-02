@@ -14,7 +14,9 @@ import ScreenHeader from "@/app/components/ui/ScreenHeader";
 import { useTheme } from "../../../context/ThemeContext";
 import { useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { useUser, useClerk } from "@clerk/clerk-expo";
+import { useAuth, useUser, useClerk } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
 import { AutoText } from "@/app/components/ui/AutoText";
 import Input from "@/app/components/ui/Input";
 import { useLanguage } from "@/app/hooks/useLanguage";
@@ -76,7 +78,9 @@ export default function TransferPointsScreen() {
   const isDark = resolvedTheme === "dark";
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const { client } = useClerk();
+  const canonicalId = getCanonicalUserId(user);
   const [recipientClerkId, setRecipientClerkId] = useState("");
   const [pointsToTransfer, setPointsToTransfer] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -86,39 +90,31 @@ export default function TransferPointsScreen() {
   // Get points from Sanity as the source of truth, fallback to metadata
   const [currentUserPoints, setCurrentUserPoints] = useState(0);
 
-  // Load user's current points from Sanity on component mount
+  // Load user's current points from authoritative wallet API / Sanity on component mount
   React.useEffect(() => {
     const loadUserPoints = async () => {
-      if (user?.id) {
+      if (user && canonicalId) {
         try {
-          const { client } = await import("@/sanityClient");
-          const userDoc = await client.fetch(
-            `*[_type == "users" && clerkId == $clerkId][0]`,
-            { clerkId: user.id }
-          );
-          const sanityPoints = userDoc?.points || 0;
-          setCurrentUserPoints(sanityPoints);
-
-          // Sync Clerk metadata with Sanity points
-          const metadataPoints = (user.unsafeMetadata as any)?.points || 0;
-          if (metadataPoints !== sanityPoints) {
-            await user.update({
-              unsafeMetadata: {
-                ...(user.unsafeMetadata as any),
-                points: sanityPoints,
-              },
-            });
+          const snapshot = await pointsApi.getWallet(getToken);
+          setCurrentUserPoints(snapshot.points);
+        } catch {
+          try {
+            const { client } = await import("@/sanityClient");
+            const userDoc = await client.fetch(
+              `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+              { clerkId: canonicalId, prodId: user.id }
+            );
+            setCurrentUserPoints(userDoc?.points || 0);
+          } catch (error) {
+            console.error("Error loading user points from Sanity:", error);
+            setCurrentUserPoints((user?.unsafeMetadata as any)?.points || 0);
           }
-        } catch (error) {
-          console.error("Error loading user points from Sanity:", error);
-          // Fallback to metadata
-          setCurrentUserPoints((user?.unsafeMetadata as any)?.points || 0);
         }
       }
     };
 
     loadUserPoints();
-  }, [user?.id]);
+  }, [canonicalId, user?.id, getToken]);
   const currentUserFriends =
     (user?.unsafeMetadata as UserMetadata)?.friends || [];
 
@@ -190,139 +186,11 @@ export default function TransferPointsScreen() {
     setIsLoading(true);
 
     try {
-      console.log("Starting transfer to:", receiverId);
+      const result = await pointsApi.transferPoints(getToken, receiverId, amount);
+      setCurrentUserPoints(result.senderPoints);
+      await user?.reload();
 
-      // Update sender's points
-      const senderNewPoints = senderPoints - amount;
-      await user.update({
-        unsafeMetadata: {
-          ...(user.unsafeMetadata as any),
-          points: senderNewPoints,
-        },
-      });
-
-      // Update fromUserPoints in friend request metadata to reflect current points
-      const updatedFriendRequests =
-        (user.unsafeMetadata as any)?.friendRequests || [];
-      const updatedRequests = updatedFriendRequests.map((req: any) => {
-        if (req.fromUserId === user.id) {
-          return {
-            ...req,
-            fromUserPoints: senderNewPoints, // Update with current points after transfer
-          };
-        }
-        return req;
-      });
-
-      await user.update({
-        unsafeMetadata: {
-          ...(user.unsafeMetadata as any),
-          friendRequests: updatedRequests.slice(-50), // Keep only recent 50
-        },
-      });
-
-      // Transaction records are now handled in the recipient update section
-
-      // Update recipient's points directly in Sanity
-      try {
-        console.log(
-          `📝 Updating recipient ${receiverId} with +${amount} points via Sanity`
-        );
-
-        const { client } = await import("@/sanityClient");
-
-        // Get recipient's current points from Sanity
-        const recipientDoc = await client.fetch(
-          `*[_type == "users" && clerkId == $clerkId][0]`,
-          { clerkId: receiverId }
-        );
-
-        const recipientCurrentPoints = recipientDoc?.points || 0;
-        const recipientNewPoints = recipientCurrentPoints + amount;
-
-        // Update recipient's points in Sanity
-        if (recipientDoc) {
-          await client
-            .patch(recipientDoc._id)
-            .set({ points: recipientNewPoints })
-            .commit();
-        } else {
-          // Create user document if it doesn't exist
-          await client.create({
-            _type: "users",
-            clerkId: receiverId,
-            email: "", // Will be updated later
-            points: recipientNewPoints,
-          });
-        }
-
-        // For now, just update the recipient's points in Sanity
-        // Clerk metadata updates for other users require server-side implementation
-        console.log(
-          `✅ Updated recipient ${receiverId} points in Sanity: ${recipientCurrentPoints} -> ${recipientNewPoints}`
-        );
-
-        // Update sender's points in Sanity
-        const senderDoc = await client.fetch(
-          `*[_type == "users" && clerkId == $clerkId][0]`,
-          { clerkId: user?.id }
-        );
-
-        if (senderDoc) {
-          await client
-            .patch(senderDoc._id)
-            .set({ points: senderNewPoints })
-            .commit();
-        } else {
-          // Create user document if it doesn't exist
-          await client.create({
-            _type: "users",
-            clerkId: user?.id,
-            email: user?.primaryEmailAddress?.emailAddress || "",
-            points: senderNewPoints,
-          });
-        }
-
-        // Update local state
-        setCurrentUserPoints(senderNewPoints);
-
-        // Add transaction record for sender (points already deducted above)
-        const senderTransactions =
-          (user.unsafeMetadata as any)?.transactions || [];
-        senderTransactions.unshift({
-          id: `transfer_sent_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-          type: "spent",
-          points: amount,
-          description: `Överfört ${amount} poäng till ${friendData.name}`,
-          date: new Date().toISOString(),
-        });
-
-        // Keep only the last 50 transactions for sender
-        const limitedSenderTransactions = senderTransactions.slice(0, 50);
-
-        await user.update({
-          unsafeMetadata: {
-            ...(user.unsafeMetadata as any),
-            transactions: limitedSenderTransactions,
-          },
-        });
-
-        console.log("✅ Transfer completed for both sender and recipient");
-      } catch (error) {
-        console.error("❌ Failed to update recipient points:", error);
-        // Revert sender's points if recipient update failed
-        await user.update({
-          unsafeMetadata: {
-            ...(user.unsafeMetadata as any),
-            points: senderPoints,
-          },
-        });
-        throw new Error(
-          "Failed to complete transfer - recipient could not be updated"
-        );
-      }
-
-      // Send notification to recipient (this works in the current setup)
+      // Send notification to recipient
       const notificationPayload = {
         title: "Poäng mottagna! 🎉",
         message: `${user?.fullName || user?.firstName || "En vän"} har överfört ${amount} poäng till dig!`,
@@ -334,9 +202,7 @@ export default function TransferPointsScreen() {
         },
       };
 
-      await nativeNotifyAPI.sendNotification(notificationPayload);
-
-      console.log("✅ Notification sent to recipient");
+      await nativeNotifyAPI.sendNotification(notificationPayload).catch(() => {});
 
       showAlert(
         "Överföring lyckades! 🎉",

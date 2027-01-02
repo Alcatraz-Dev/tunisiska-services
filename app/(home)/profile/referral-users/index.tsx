@@ -1,5 +1,5 @@
 import { currentDateLocale } from "@/app/lib/time";
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   View,
   TouchableOpacity,
@@ -8,7 +8,9 @@ import {
   ActivityIndicator,
   Share,
 } from "react-native";
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
 import { Ionicons } from "@expo/vector-icons";
 import AppIcon from "@/app/components/ui/AppIcon";
 import PrimaryButton from "@/app/components/ui/PrimaryButton";
@@ -57,6 +59,12 @@ export default function ReferralUsers() {
   const { language } = useLanguage();
   const referralCodeHint = useTranslationText("Ange referral-koden", language);
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
+  const canonicalId = getCanonicalUserId(user);
+  const userRef = useRef(user);
+  const getTokenRef = useRef(getToken);
+  userRef.current = user;
+  getTokenRef.current = getToken;
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
   const theme = useThemeColors();
@@ -91,17 +99,17 @@ export default function ReferralUsers() {
   const [inputReferralCode, setInputReferralCode] = useState("");
   const [isProcessingReferral, setIsProcessingReferral] = useState(false);
 
-  // generate referral code
-  const generateReferralCode = (userId: string) => `${userId}`;
-
+  // Generate the referral code from the stable canonical user ID.
   const getOrCreateReferralCode = async (): Promise<string> => {
-    if (!user) throw new Error("User not available");
-    const metadata = user.unsafeMetadata as UserMetadata;
+    const currentUser = userRef.current;
+    if (!currentUser) throw new Error("User not available");
+    const metadata = currentUser.unsafeMetadata as UserMetadata;
     if (metadata?.referralCode) return metadata.referralCode;
-    const newCode = generateReferralCode(user.id);
+    const currentCanonicalId = getCanonicalUserId(currentUser);
+    const newCode = `${currentCanonicalId || currentUser.id}`;
 
     // Update Clerk metadata
-    await user.update({
+    await currentUser.update({
       unsafeMetadata: { ...metadata, referralCode: newCode },
     });
 
@@ -109,8 +117,8 @@ export default function ReferralUsers() {
     try {
       const { client } = await import('@/sanityClient');
       const userDoc = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user.id }
+        `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+        { clerkId: currentCanonicalId, prodId: currentUser.id }
       );
 
       if (userDoc) {
@@ -119,8 +127,9 @@ export default function ReferralUsers() {
         // Create user document if it doesn't exist
         await client.create({
           _type: 'users',
-          clerkId: user.id,
-          email: user.primaryEmailAddress?.emailAddress || '',
+          clerkId: currentCanonicalId,
+          ...(currentUser.id !== currentCanonicalId ? { clerkProdId: currentUser.id } : {}),
+          email: currentUser.primaryEmailAddress?.emailAddress || '',
           referralCode: newCode,
           points: 0,
         });
@@ -133,52 +142,41 @@ export default function ReferralUsers() {
   };
 
   const loadReferralData = useCallback(async () => {
-    if (!user) return;
+    const currentUser = userRef.current;
+    if (!currentUser) return;
     try {
       setLoading(true);
       const code = await getOrCreateReferralCode();
       setReferralCode(code);
-      const metadata = user.unsafeMetadata as UserMetadata;
+      const metadata = currentUser.unsafeMetadata as UserMetadata;
       setUsedReferralCode(metadata?.referralBy || "");
 
-      // Get points and referrals from Sanity as source of truth
       let totalPoints = metadata?.points ?? 0;
       let currentReferrals = Array.isArray(metadata?.referrals)
         ? metadata.referrals
         : [];
       try {
-        const { client } = await import('@/sanityClient');
-        const userDoc = await client.fetch(
-          `*[_type == "users" && clerkId == $clerkId][0]`,
-          { clerkId: user.id }
-        );
-        if (userDoc?.points !== undefined) {
-          totalPoints = userDoc.points;
-          // Sync Clerk metadata with Sanity
-          if (metadata?.points !== totalPoints) {
-            await user.update({
-              unsafeMetadata: {
-                ...metadata,
-                points: totalPoints,
-              }
-            });
-          }
+        const snapshot = await pointsApi.getWallet(() => getTokenRef.current());
+        totalPoints = snapshot.points;
+        if (snapshot.referralBy) setUsedReferralCode(snapshot.referralBy);
+        if (Array.isArray(snapshot.referrals) && snapshot.referrals.length > 0) {
+          currentReferrals = snapshot.referrals;
         }
-        if (userDoc?.referrals && Array.isArray(userDoc.referrals)) {
-          // Sync referrals with Sanity
-          const sanityReferrals = userDoc.referrals;
-          if (JSON.stringify(currentReferrals) !== JSON.stringify(sanityReferrals)) {
-            await user.update({
-              unsafeMetadata: {
-                ...metadata,
-                referrals: sanityReferrals,
-              }
-            });
-            currentReferrals = sanityReferrals;
+      } catch {
+        try {
+          const { client } = await import('@/sanityClient');
+          const userDoc = await client.fetch(
+            `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+            { clerkId: canonicalId, prodId: currentUser.id }
+          );
+          if (userDoc?.points !== undefined) totalPoints = userDoc.points;
+          if (userDoc?.referralBy) setUsedReferralCode(userDoc.referralBy);
+          if (userDoc?.referrals && Array.isArray(userDoc.referrals)) {
+            currentReferrals = userDoc.referrals;
           }
+        } catch (error) {
+          console.error('Error loading data from Sanity:', error);
         }
-      } catch (error) {
-        console.error('Error loading data from Sanity:', error);
       }
       setReferrals(currentReferrals);
       setStats({
@@ -196,15 +194,18 @@ export default function ReferralUsers() {
         activeReferrals: currentReferrals.filter((r) => r.status === "active")
           .length,
       });
+    } catch (error) {
+      console.error("Error loading referral data:", error);
+      showAlert("Fel", "Kunde inte ladda referral-data. Försök igen.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [user]);
+  }, [canonicalId]);
 
   useEffect(() => {
     if (isLoaded && user) loadReferralData();
-  }, [isLoaded, user, loadReferralData]);
+  }, [isLoaded, user?.id, loadReferralData]);
 
   const handleShare = async () => {
     try {
@@ -241,150 +242,17 @@ export default function ReferralUsers() {
     setIsProcessingReferral(true);
 
     try {
-      // Check if the referral code exists and belongs to another user
-      const { client } = await import('@/sanityClient');
-
-      // Find the user with this referral code (check both referralCode and clerkId as fallback)
-      let referrerUser = await client.fetch(
-        `*[_type == "users" && referralCode == $code][0]`,
-        { code }
-      );
-
-      // If not found by referralCode, try searching by clerkId
-      if (!referrerUser) {
-        referrerUser = await client.fetch(
-          `*[_type == "users" && clerkId == $code][0]`,
-          { code }
-        );
-      }
-
-      if (!referrerUser) {
-        showAlert("Fel", "Ogiltig referral-kod - kunde inte hitta användaren");
-        return;
-      }
-
-      if (referrerUser.clerkId === user?.id) {
-        showAlert("Fel", "Du kan inte använda din egen referral-kod");
-        return;
-      }
-
-      // Check if user already has referrals from this referrer
-      const existingReferral = referrals.find(r => r.clerkId === referrerUser.clerkId);
-      if (existingReferral) {
-        showAlert("Info", "Du har redan använt denna referral-kod");
-        return;
-      }
-
-      // Check if referrer has reached their maximum referral limit (10)
-      const referrerReferrals = referrerUser.referrals || [];
-      if (referrerReferrals.length >= 10) {
-        showAlert("Info", "Denna användare har redan nått maxgränsen för referrals (10 användare)");
-        return;
-      }
-
-      // Check if current user has reached their maximum referral limit (10)
-      if (referrals.length >= 10) {
-        showAlert("Info", "Du kan endast använda upp till 10 referral-koder");
-        return;
-      }
-
-      // Award points to both users
-      const referralBonus = 50; // 50 points bonus
-
-      // Update current user's points
-      const currentUserPoints = stats.totalPoints;
-      const newUserPoints = currentUserPoints + referralBonus;
-
-      // Update referrer's points
-      const referrerPoints = referrerUser.points || 0;
-      const newReferrerPoints = referrerPoints + referralBonus;
-
-      // Update current user in Sanity
-      const currentUserDoc = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user?.id }
-      );
-
-      if (currentUserDoc) {
-        await client.patch(currentUserDoc._id).set({ points: newUserPoints }).commit();
-      }
-
-      // Update referrer in Sanity
-      await client.patch(referrerUser._id).set({ points: newReferrerPoints }).commit();
-
-      // Update current user's metadata
-      const newReferral = {
-        id: `referral_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        clerkId: referrerUser.clerkId,
-        name: referrerUser.name || referrerUser.firstName || `User ${referrerUser.clerkId.slice(-8)}`,
-        joinedAt: new Date().toISOString(),
-        status: "active" as const,
-        pointsEarned: referralBonus,
-      };
-
-      const updatedReferrals = [...referrals, newReferral];
+      const result = await pointsApi.applyReferralCode(getToken, code);
+      const updatedReferrals = [...referrals, result.referral];
       const updatedStats = {
         ...stats,
-        totalPoints: newUserPoints,
-        referralPoints: stats.referralPoints + referralBonus,
+        totalPoints: result.points,
+        referralPoints: stats.referralPoints + result.referralBonus,
         totalReferrals: updatedReferrals.length,
         completedReferrals: stats.completedReferrals + 1,
       };
 
-      await user?.update({
-        unsafeMetadata: {
-          ...user.unsafeMetadata,
-          points: newUserPoints,
-          referrals: updatedReferrals,
-          referralBy: code,
-        }
-      });
-
-      // Update referrer's metadata (add referral record)
-      // Note: This would require server-side implementation for other users
-      // For now, we'll just update their points in Sanity
-
-      // Add referral record to referrer's metadata (if we can access it)
-      // This is a simplified version - in production you'd want server-side logic
-      const referrerReferralRecord = {
-        id: `referral_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        clerkId: user?.id || '',
-        name: user?.fullName || user?.firstName || `User ${user?.id?.slice(-8)}`,
-        joinedAt: new Date().toISOString(),
-        status: "completed" as const,
-        pointsEarned: referralBonus,
-      };
-
-      // Update referrer's referrals in Sanity
-      const referrerCurrentReferrals = referrerUser.referrals || [];
-      const updatedReferrerReferrals = [...referrerCurrentReferrals, referrerReferralRecord];
-
-      await client.patch(referrerUser._id).set({
-        referrals: updatedReferrerReferrals.slice(0, 100), // Limit to 100
-        points: newReferrerPoints
-      }).commit();
-
-      // Add transaction record for current user
-      const transactions = (user?.unsafeMetadata as any)?.transactions || [];
-      transactions.unshift({
-        id: `referral_bonus_${Date.now()}`,
-        type: "earned",
-        points: referralBonus,
-        description: `Referral bonus från ${newReferral.name}`,
-        date: new Date().toISOString(),
-      });
-
-      // Keep only the last 50 transactions
-      const limitedTransactions = transactions.slice(0, 50);
-
-      await user?.update({
-        unsafeMetadata: {
-          ...user.unsafeMetadata,
-          transactions: limitedTransactions,
-        }
-      });
-
-      // Update local state
+      await user?.reload();
       setReferrals(updatedReferrals);
       setStats(updatedStats);
       setUsedReferralCode(code);
@@ -392,23 +260,20 @@ export default function ReferralUsers() {
 
       showAlert(
         "Referral lyckades! 🎉",
-        `Du har fått ${referralBonus} bonuspoäng! ${newReferral.name} har också fått ${referralBonus} poäng.`
+        `Du har fått ${result.referralBonus} bonuspoäng! ${result.referrerName} har också fått ${result.referralBonus} poäng.`
       );
 
       // Send notification to referrer
-      const notificationPayload = {
+      await nativeNotifyAPI.sendNotification({
         title: "Referral bonus! 🎉",
-        message: `${user?.fullName || user?.firstName || 'En användare'} använde din referral-kod och du fick ${referralBonus} bonuspoäng!`,
-        subID: referrerUser.clerkId,
+        message: `${user?.fullName || user?.firstName || 'En användare'} använde din referral-kod och du fick ${result.referralBonus} bonuspoäng!`,
+        subID: result.referrerClerkId,
         pushData: {
           type: "referral_bonus",
-          amount: referralBonus,
+          amount: result.referralBonus,
           fromUser: user?.fullName || user?.firstName || 'En användare',
         },
-      };
-
-      await nativeNotifyAPI.sendNotification(notificationPayload);
-
+      }).catch(() => {});
     } catch (error: any) {
       console.error("Referral error:", error);
       showAlert("Fel", error.message || "Kunde inte använda referral-koden");

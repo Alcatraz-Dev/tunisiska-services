@@ -9,21 +9,35 @@ export const createNewUser = async ({
   name,
   email,
   clerkId,
+  clerkProdId,
   pushToken,
 }: {
   name: string;
   email: string;
   clerkId: string;
+  clerkProdId?: string;
   pushToken: any;
 }) => {
-  const user = await client.create({
-    _type: "users",
-    name,
-    email,
-    clerkId,
-    pushToken,
-  });
-  return user;
+  // Never create a profile directly from the client. Profile creation is
+  // owned by the authenticated, idempotent POST /api/users/ensure endpoint,
+  // which resolves the canonical identity first. Here we only update the
+  // existing document (push token and optional clerkProdId link).
+  const existing = await client.fetch(
+    `*[_type == "users" && (clerkId == $clerkId || clerkId == $prodId || clerkProdId == $prodId || clerkProdId == $clerkId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+    { clerkId, prodId: clerkProdId || clerkId },
+  );
+  if (!existing?._id) return null;
+  const patch: Record<string, any> = {};
+  if (clerkProdId && clerkProdId !== clerkId && existing.clerkProdId !== clerkProdId) {
+    patch.clerkProdId = clerkProdId;
+  }
+  if (pushToken && existing.expoPushToken !== pushToken) {
+    patch.expoPushToken = pushToken;
+  }
+  if (Object.keys(patch).length > 0) {
+    return client.patch(existing._id).set(patch).commit();
+  }
+  return existing;
 };
 
 export const liveStatusQuery = `*[_type == "liveStatus" && !(_id in path("drafts.**"))][0]{

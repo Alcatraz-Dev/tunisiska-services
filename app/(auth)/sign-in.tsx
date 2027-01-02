@@ -138,6 +138,11 @@ export default function SignInScreen() {
             <ThemedText variant="bodySm" style={{ color: theme.accent, fontWeight: "700" }}>Create account</ThemedText>
           </Link>
         </View>
+        <View style={{ alignItems: "center", marginTop: spacing.md }}>
+          <Link href={"/recovery" as any}>
+            <ThemedText variant="bodySm" style={{ color: theme.accent, fontWeight: "600" }}>Recover an existing account</ThemedText>
+          </Link>
+        </View>
         <StatusBar style={isDark ? "light" : "dark"} />
       </ScrollView>
     </View>

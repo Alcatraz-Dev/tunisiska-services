@@ -1,6 +1,7 @@
 import React from "react";
 import { TouchableOpacity, View, ActivityIndicator, Alert } from "react-native";
-import { useOAuth, useUser } from "@clerk/clerk-expo";
+import { useAuth, useOAuth, useUser } from "@clerk/clerk-expo";
+import { useRouter } from "expo-router";
 import { useWarmUpBrowser } from "../hooks/useWarmUpBrowser";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
@@ -12,7 +13,9 @@ import { showAlert } from "../utils/showAlert";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { registerForPushNotificationsAsync } from "../hooks/usePushNotifications";
 import { createNewUser } from "../hooks/useQuery";
+import { ensureServerUserProfile } from "../services/userProfileApi";
 import { nativeNotifyAPI } from "../services/nativeNotifyApi";
+import { getCanonicalUserId } from "../utils/clerkUser";
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -24,6 +27,8 @@ type Props = {
 export default function AppleSignInButton({ setUserProfile, forceDark }: Props) {
   useWarmUpBrowser();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
+  const router = useRouter();
   const { startOAuthFlow } = useOAuth({ strategy: "oauth_apple" });
   const [loading, setLoading] = React.useState(false);
 
@@ -45,25 +50,27 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
     try {
       if (!user) return;
 
+      const existingMeta = (user.unsafeMetadata ?? {}) as Record<string, unknown>;
+      const canonicalId = getCanonicalUserId(user) || userId;
       const updatedMetadata = {
-        ...user.publicMetadata,
-        membershipTier: "Standardmedlem",
-        shipmentsCompleted: 0,
-        ongoingShipments: 0,
-        points: 100,
-        defaultLanguage: "Svenska",
-        country: country || "Sverige",
-        referralCode: user?.id,
-        signUpMethod: "apple",
+        ...existingMeta,
+        membershipTier: existingMeta.membershipTier || "Standardmedlem",
+        shipmentsCompleted: existingMeta.shipmentsCompleted ?? 0,
+        ongoingShipments: existingMeta.ongoingShipments ?? 0,
+        points: typeof existingMeta.points === "number" ? existingMeta.points : 100,
+        defaultLanguage: existingMeta.defaultLanguage || "Svenska",
+        country: country || (existingMeta.country as string) || "Sverige",
+        referralCode: existingMeta.referralCode || canonicalId,
+        signUpMethod: existingMeta.signUpMethod || "apple",
         appleProfile: {
           givenName: firstName,
           familyName: lastName,
           email,
         },
-        address,
-        city,
-        postalCode,
-        phoneNumber,
+        ...(address !== undefined ? { address } : {}),
+        ...(city !== undefined ? { city } : {}),
+        ...(postalCode !== undefined ? { postalCode } : {}),
+        ...(phoneNumber !== undefined ? { phoneNumber } : {}),
       };
 
       await user.update({ unsafeMetadata: updatedMetadata });
@@ -122,11 +129,62 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
         }
 
         if (user && user?.emailAddresses[0]?.emailAddress) {
+          const canonicalId = getCanonicalUserId(user);
+          let profileReady = false;
+          try {
+            await ensureServerUserProfile(getToken);
+            profileReady = true;
+          } catch (profileError: any) {
+            console.warn("Profile ensure after Apple sign-in failed:", profileError);
+            if (profileError?.code === "recovery_required") {
+              await showAlert(
+                "Account recovery needed",
+                "This Apple sign-in uses Hide My Email. If you used Tunisiska before, recover your existing account. If you are new, create a new profile.",
+                [
+                  {
+                    text: "Recover existing account",
+                    onPress: () => router.push("/recovery" as any),
+                  },
+                  {
+                    text: "I am new — create a new profile",
+                    onPress: () => {
+                      void (async () => {
+                        try {
+                          await ensureServerUserProfile(getToken, { newRelayAccount: true });
+                          router.replace("/" as any);
+                        } catch (newError: any) {
+                          await showAlert(
+                            "Account recovery needed",
+                            newError?.message || "Could not create a new profile.",
+                          );
+                        }
+                      })();
+                    },
+                  },
+                ],
+              );
+            } else if (profileError?.code === "owner_assisted_required") {
+              await showAlert(
+                "Account recovery needed",
+                "This account needs owner-assisted recovery. Contact support.",
+                [
+                  {
+                    text: "Open Account Recovery",
+                    onPress: () => router.push("/recovery" as any),
+                  },
+                ],
+              );
+            } else {
+              await showAlert("Error", profileError?.message || "Could not load your profile.");
+            }
+          }
+          if (!profileReady) return;
           const token = await registerForPushNotificationsAsync();
           const data = await createNewUser({
             name: user.firstName || "",
             email: user.emailAddresses[0]?.emailAddress || "",
-            clerkId: user.id,
+            clerkId: canonicalId,
+            clerkProdId: user.id,
             pushToken: token,
           });
           console.log(data);
@@ -136,10 +194,10 @@ export default function AppleSignInButton({ setUserProfile, forceDark }: Props) 
             const result = await nativeNotifyAPI.sendNotification({
               title: "Välkommen till Tunisiska Mega Service !",
               message: "Tack för att du registrerade dig! Utforska våra tjänster och börja boka.",
-              subID: user.id,
+              subID: canonicalId,
               pushData: {
                 type: "welcome",
-                userId: user.id,
+                userId: canonicalId,
                 timestamp: new Date().toISOString(),
               }
             });

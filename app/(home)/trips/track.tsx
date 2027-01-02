@@ -8,6 +8,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import Animated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import Svg, { Circle, Defs, LinearGradient, Stop } from "react-native-svg";
 import { useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
 
 import ThemedText from "@/app/components/ui/ThemedText";
 import PressableScale from "@/app/components/ui/PressableScale";
@@ -79,16 +80,17 @@ export default function TrackShipmentScreen() {
   }, [searchQuery]);
 
   const load = useCallback(async () => {
-    if (!user?.id) {
+    const canonicalId = getCanonicalUserId(user);
+    if (!canonicalId) {
       setLoading(false);
       return;
     }
     setLoading(true);
-    const result = await getMyShipments(user.id);
+    const result = await getMyShipments(canonicalId);
     setShipments(result);
     setSelectedId((current) => current ?? result[0]?.id ?? null);
     setLoading(false);
-  }, [user?.id]);
+  }, [user]);
 
   useEffect(() => {
     if (isLoaded) load();

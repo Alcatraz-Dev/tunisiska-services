@@ -31,9 +31,22 @@ import AppIcon from "@/app/components/ui/AppIcon";
 import PrimaryButton from "@/app/components/ui/PrimaryButton";
 import Input from "@/app/components/ui/Input";
 import { showAlert } from "@/app/utils/showAlert";
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "@/app/utils/clerkUser";
+import { pointsApi } from "@/app/services/pointsApi";
+import { useWalletBalance } from "@/app/hooks/useWalletBalance";
+import {
+  clampCombinedPoints,
+  createBookingIdempotencyKey,
+  getBookingDisplayTotal,
+  getPointsUsedForPayment,
+  pointsForSek,
+  sekForPoints,
+} from "@/app/utils/bookingPoints";
+import { showPointsPaymentError } from "@/app/utils/pointsAlerts";
 import { MoveOrderService } from "@/app/services/moveOrderService";
 import PaymentStripeJS from "@/app/components/PaymentStripeJS";
+import { ONLINE_PAYMENTS_ENABLED, ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE } from "@/app/config/onlinePayments";
 import { currentDateLocale } from "@/app/lib/time";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { translateNow } from "@/app/hooks/useTranslation";
@@ -45,6 +58,8 @@ export default function Move() {
   const { language } = useLanguage();
   const isDark = resolvedTheme === "dark";
   const { user } = useUser();
+  const { getToken } = useAuth();
+  const canonicalId = getCanonicalUserId(user);
 
   // Customer info
   const [customerName, setCustomerName] = useState(user?.fullName || "");
@@ -68,21 +83,17 @@ export default function Move() {
 
   // Pricing and payment
   const [estimatedPrice, setEstimatedPrice] = useState(0);
-  const [userPoints, setUserPoints] = useState(0);
   const [pointsToUse, setPointsToUse] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState<'stripe' | 'points' | 'combined' | 'cash'>('cash');
   const [showPayment, setShowPayment] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const {
+    points: walletPoints,
+    setPoints: setWalletPoints,
+    refresh: refreshWallet,
+  } = useWalletBalance();
 
   const router = useRouter();
-
-  useEffect(() => {
-    // Load user points
-    if (user?.unsafeMetadata) {
-      const metadata = user.unsafeMetadata as { points?: number };
-      setUserPoints(metadata.points || 0);
-    }
-  }, [user]);
 
   useEffect(() => {
     // Calculate price when form data changes
@@ -112,16 +123,75 @@ export default function Move() {
   };
 
   const handlePointsChange = (points: string) => {
-    const pointsNum = parseInt(points) || 0;
-    const maxPoints = Math.min(userPoints, estimatedPrice * 10); // Assuming 1 SEK = 10 points
-    setPointsToUse(Math.min(pointsNum, maxPoints));
+    const pointsNum = parseInt(points, 10) || 0;
+    setPointsToUse(clampCombinedPoints(pointsNum, estimatedPrice, walletPoints));
   };
 
-  const getFinalPrice = () => {
-    const pointsValue = pointsToUse / 10; // Convert points to SEK
-    return Math.max(0, estimatedPrice - pointsValue);
+  const getFinalPrice = () =>
+    getBookingDisplayTotal(paymentMethod, estimatedPrice, pointsToUse);
+
+  type PaymentResult = {
+    success: boolean;
+    pointsSpent?: number;
+    spendTransactionId?: string;
+    errorShown?: boolean;
   };
+
+  const processPointsPayment = async (
+    method: "points" | "combined",
+    amount: number,
+  ): Promise<PaymentResult> => {
+    if (!user) {
+      showAlert("Error", "You must be signed in to book.");
+      return { success: false, errorShown: true };
+    }
+
+    const pointsNeeded =
+      method === "points"
+        ? pointsForSek(amount)
+        : clampCombinedPoints(pointsToUse, amount, walletPoints);
+    if (method === "combined" && pointsNeeded <= 0) {
+      showAlert("Error", "Enter the points you want to use for this payment.");
+      return { success: false, errorShown: true };
+    }
+    const idempotencyKey = createBookingIdempotencyKey(
+      method === "points" ? "move_spend" : "move_combined_spend",
+    );
+
+    try {
+      const spendRes = await pointsApi.spendPoints(
+        getToken,
+        pointsNeeded,
+        method === "points" ? "Flytt med poäng" : "Flytt (delbetalning med poäng)",
+        {
+          idempotencyKey,
+          amountSek: amount,
+          mode: method === "points" ? "full" : "partial",
+        },
+      );
+      setWalletPoints(spendRes.points);
+      await user.reload().catch(() => {});
+      return {
+        success: true,
+        pointsSpent: pointsNeeded,
+        spendTransactionId: spendRes.transaction.id,
+      };
+    } catch (error) {
+      console.error("Points payment failed:", error);
+      const shown = showPointsPaymentError(error, language, pointsNeeded);
+      await refreshWallet();
+      if (!shown) {
+        showAlert("Payment failed", "Payment could not be completed. Please try again.");
+      }
+      return { success: false, errorShown: true };
+    }
+  };
+
   const createMoveOrder = async (skipPaymentCheck = false) => {
+    if (!ONLINE_PAYMENTS_ENABLED && (paymentMethod === 'stripe' || paymentMethod === 'combined')) {
+      showAlert("Online payments unavailable", ONLINE_PAYMENTS_UNAVAILABLE_MESSAGE);
+      return;
+    }
     // Required field validation
     if (!customerName.trim()) {
       showAlert("Error", "Name is required.");
@@ -162,8 +232,42 @@ export default function Move() {
       return;
     }
 
+    let paymentResult: PaymentResult = { success: true };
+
+    const rollbackPoints = async () => {
+      if (!paymentResult.spendTransactionId || !paymentResult.pointsSpent) return true;
+      try {
+        const refundRes = await pointsApi.refundPoints(
+          getToken,
+          paymentResult.pointsSpent,
+          "Återbetalning efter misslyckad bokning",
+          {
+            idempotencyKey: createBookingIdempotencyKey("move_refund"),
+            originalTransactionId: paymentResult.spendTransactionId,
+          },
+        );
+        setWalletPoints(refundRes.points);
+        await refreshWallet();
+        return true;
+      } catch (refundError) {
+        console.error("Points rollback failed:", refundError);
+        await refreshWallet();
+        return false;
+      }
+    };
+
     try {
       setIsLoading(true);
+
+      // Points-only payments are charged before the order is created. Combined
+      // payments arrive here after the card part succeeds (skipPaymentCheck).
+      if (paymentMethod === "points" || (paymentMethod === "combined" && skipPaymentCheck)) {
+        paymentResult = await processPointsPayment(paymentMethod, estimatedPrice);
+        if (!paymentResult.success) {
+          setIsLoading(false);
+          return;
+        }
+      }
 
       const scheduledDateTime = new Date(
         date.getFullYear(),
@@ -173,8 +277,12 @@ export default function Move() {
         time.getMinutes()
       ).toISOString();
 
+      const pointsUsedForOrder =
+        paymentResult.pointsSpent ??
+        getPointsUsedForPayment(paymentMethod, estimatedPrice, pointsToUse);
+
       const orderData = {
-        userId: user?.id!,
+        userId: canonicalId,
         customerInfo: {
           name: customerName,
           phone: customerPhone,
@@ -187,23 +295,12 @@ export default function Move() {
         numberOfPersons: parseInt(numPersons),
         hasElevator,
         itemCategories: selectedCategories,
-        totalPrice: estimatedPrice,
-        pointsUsed: pointsToUse,
+        totalPrice: getFinalPrice(),
+        pointsUsed: pointsUsedForOrder,
         paymentMethod,
         notes,
         specialRequirements: notes,
       };
-
-      // Skip payment processing if called from payment success callback
-      if (!skipPaymentCheck && paymentMethod !== 'cash') {
-        const finalPrice = getFinalPrice();
-        if (finalPrice > 0) {
-          // Show payment modal for non-cash payments
-          setShowPayment(true);
-          setIsLoading(false);
-          return;
-        }
-      }
 
       // Create order directly (for cash payment, points-only payment, or after successful payment)
       const result = await MoveOrderService.createMoveOrder(orderData);
@@ -213,15 +310,23 @@ export default function Move() {
         await MoveOrderService.sendOrderConfirmationNotification(orderData.userId, orderData);
         showAlert(
           'Order created! 🎉',
-          `Your move has been booked.\\n\\nOrder number: ${result.order._id}\\nTotal: ${estimatedPrice} SEK\\nPoints used: ${pointsToUse}`
+          `Your move has been booked.\\n\\nOrder number: ${result.order._id}\\nTotal: ${estimatedPrice} SEK\\nPoints used: ${pointsUsedForOrder}`
         );
         router.back();
       } else {
-        showAlert('Error', result.error || 'Could not create order');
+        const refunded = await rollbackPoints();
+        showAlert(
+          'Error',
+          `${result.error || 'Could not create order'}${refunded ? '' : ' Points refund is pending. Please contact support.'}`
+        );
       }
     } catch (error: any) {
       console.error('Error creating move order:', error);
-      showAlert('Error', error.message || 'Could not create order');
+      const refunded = await rollbackPoints();
+      showAlert(
+        'Error',
+        `${error?.message || 'Could not create order'}${refunded ? '' : ' Points refund is pending. Please contact support.'}`
+      );
     } finally {
       setIsLoading(false);
     }
@@ -377,9 +482,10 @@ export default function Move() {
               <PaymentMethodPicker
                 value={paymentMethod}
                 onChange={setPaymentMethod}
-                points={userPoints}
+                points={walletPoints}
                 pointsUsed={pointsToUse}
                 onPointsChange={(value) => handlePointsChange(String(value))}
+                requiredPoints={pointsForSek(estimatedPrice)}
                 cashLabel="Cash on moving day"
                 cashHint="Pay the movers when the job is done"
                 cardHint="Pay securely by card now"

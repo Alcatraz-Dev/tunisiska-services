@@ -12,7 +12,9 @@ import { showAlert } from "../utils/showAlert";
 import GoogleSignInButton from "../components/GoogleSignInButton";
 import AppleSignInButton from "../components/AppleSignInButton";
 import { nativeNotifyAPI } from "../services/nativeNotifyApi";
-import { useUser } from "@clerk/clerk-expo";
+import { useAuth, useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "../utils/clerkUser";
+import { ensureServerUserProfile } from "../services/userProfileApi";
 import PrimaryButton from "../components/ui/PrimaryButton";
 import ThemedText from "../components/ui/ThemedText";
 import { useThemeColors } from "@/app/theme";
@@ -20,6 +22,7 @@ import { radii, spacing } from "@/app/theme/spacing";
 
 export default function SignUpScreen() {
   const { isLoaded, signUp, setActive } = useSignUp();
+  const { getToken } = useAuth();
   const { user } = useUser();
   const router = useRouter();
   const { resolvedTheme } = useTheme();
@@ -63,22 +66,53 @@ export default function SignUpScreen() {
       if (signUpAttempt.status === "complete") {
         await setActive({ session: signUpAttempt.createdSessionId });
 
+        // Create exactly one Sanity profile through the authenticated server
+        // endpoint. The server derives the canonical Clerk ID from the verified
+        // token and the operation is idempotent; do not block sign-in if the
+        // backend is temporarily unavailable.
+        try {
+          await ensureServerUserProfile(getToken);
+        } catch (profileError: any) {
+          console.warn("Profile bootstrap failed after sign-up:", profileError);
+          if (
+            profileError?.code === "recovery_required" ||
+            profileError?.code === "owner_assisted_required"
+          ) {
+            await showAlert(
+              "Account recovery needed",
+              profileError?.code === "recovery_required"
+                ? "This account needs secure account recovery before it can be used. Open Account Recovery."
+                : "This account needs owner-assisted recovery. Contact support.",
+              [
+                {
+                  text: "Open Account Recovery",
+                  onPress: () => router.push("/recovery" as any),
+                },
+              ],
+            );
+            return;
+          }
+          await showAlert("Error", profileError?.message || "Could not load your profile.");
+          return;
+        }
+
         // Send welcome notification to new user
-        if (user?.id) {
+        const canonicalId = getCanonicalUserId(user) || signUpAttempt.createdUserId;
+        if (canonicalId) {
           try {
             const result = await nativeNotifyAPI.sendNotification({
               title: "Välkommen till Tunisiska Mega Service !",
               message: "Tack för att du registrerade dig! Utforska våra tjänster och börja boka.",
-              subID: user.id,
+              subID: canonicalId,
               pushData: {
                 type: "welcome",
-                userId: user.id,
+                userId: canonicalId,
                 timestamp: new Date().toISOString(),
               }
             });
             console.log("✅ Welcome notification result:", result);
             if (result.success) {
-              console.log("✅ Welcome notification sent to new user:", user.id);
+              console.log("✅ Welcome notification sent to new user:", canonicalId);
             } else {
               console.warn("⚠️ Welcome notification failed:", result.error);
             }

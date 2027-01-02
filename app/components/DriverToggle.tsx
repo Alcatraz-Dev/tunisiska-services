@@ -2,6 +2,7 @@ import { Switch, View, Image, Linking } from "react-native";
 import { useState, useEffect } from "react";
 import * as Location from "expo-location";
 import { useUser } from "@clerk/clerk-expo";
+import { getCanonicalUserId } from "../utils/clerkUser";
 import { AutoText } from "./ui/AutoText";
 import { showAlert } from "../utils/showAlert";
 import icons from "../constants/icons";
@@ -10,15 +11,16 @@ export default function DriverToggle({ isDark }: { isDark: boolean }) {
   const [isDriver, setIsDriver] = useState(false);
   const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
   const { user, isLoaded } = useUser();
+  const canonicalId = getCanonicalUserId(user);
 
   useEffect(() => {
     const loadUserProfile = async () => {
-      if (!isLoaded || !user) return;
+      if (!isLoaded || !user || !canonicalId) return;
       try {
         const { client } = await import("@/sanityClient");
         const userDoc = await client.fetch(
-          `*[_type == "users" && clerkId == $clerkId][0]`,
-          { clerkId: user.id }
+          `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+          { clerkId: canonicalId, prodId: user.id }
         );
         if (userDoc) setIsDriver(userDoc.isDriver || false);
       } catch (e) {
@@ -26,7 +28,7 @@ export default function DriverToggle({ isDark }: { isDark: boolean }) {
       }
     };
     loadUserProfile();
-  }, [isLoaded, user]);
+  }, [isLoaded, canonicalId, user?.id]);
 
   // Check permission status
   const checkLocationPermission = async (): Promise<boolean> => {
@@ -81,14 +83,15 @@ export default function DriverToggle({ isDark }: { isDark: boolean }) {
     try {
       const { client } = await import("@/sanityClient");
       const existingUser = await client.fetch(
-        `*[_type == "users" && clerkId == $clerkId][0]`,
-        { clerkId: user?.id }
+        `*[_type == "users" && (clerkId == $clerkId || clerkProdId == $prodId)] | order(isAdmin desc, _updatedAt desc)[0]`,
+        { clerkId: canonicalId, prodId: user?.id }
       );
 
       if (!existingUser) {
         await client.create({
           _type: "users",
-          clerkId: user?.id,
+          clerkId: canonicalId,
+          ...(user?.id && user.id !== canonicalId ? { clerkProdId: user.id } : {}),
           email: user?.emailAddresses[0]?.emailAddress,
           isDriver: value,
         });

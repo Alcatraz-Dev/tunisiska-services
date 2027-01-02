@@ -1,7 +1,7 @@
 {
   "name": "clerk-expo-quickstart",
   "main": "expo-router/entry",
-  "version": "1.0.7",
+  "version": "1.0.9",
   "scripts": {
     "start": "concurrently \"npm run dev\" \"npm run server\"",
     "dev": "concurrently \"expo start\" \"npm run server\"",
@@ -24,7 +24,7 @@
     "postinstall": "patch-package"
   },
   "dependencies": {
-    "@clerk/backend": "^2.13.0",
+    "@clerk/backend": "^2.36.0",
     "@clerk/clerk-expo": "^2.20.0",
     "@clerk/clerk-react": "^5.60.1",
     "@clerk/clerk-sdk-node": "^5.1.6",
@@ -52,6 +52,7 @@
     "expo-build-properties": "~58.0.12",
     "expo-clipboard": "~58.0.4",
     "expo-constants": "~58.0.15",
+    "expo-contacts": "^58.0.12",
     "expo-crypto": "~58.0.8",
     "expo-dev-client": "~58.0.21",
     "expo-device": "~58.0.5",
@@ -70,6 +71,7 @@
     "expo-secure-store": "~58.0.3",
     "expo-server-sdk": "^4.0.0",
     "expo-sharing": "~58.0.23",
+    "expo-sms": "^58.0.3",
     "expo-splash-screen": "~58.0.14",
     "expo-status-bar": "~58.0.5",
     "expo-system-ui": "~58.0.7",
@@ -122,14 +124,19 @@
     "typescript": "~6.0.3"
   },
   "overrides": {
-    "@clerk/shared": "3.47.5",
+    "@clerk/shared": "3.48.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native-safe-area-context": "~5.11.1",
     "react-native-autoscroll-flatlist": {
       "react": "$react",
       "react-native": "$react-native"
-    }
+    },
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.4",
+    "axios": "1.23.0",
+    "node-forge": "1.5.0",
+    "terser": "5.51.4"
   },
   "private": true,
   "expo": {
