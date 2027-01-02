@@ -1,336 +1,867 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { Alert, Platform, ScrollView, View, Share } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Image,
+  KeyboardAvoidingView,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Share,
+  TextInput,
+  View,
+} from "react-native";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { useRouter } from "expo-router";
 import * as Clipboard from "expo-clipboard";
-import * as Contacts from "expo-contacts";
-import * as Linking from "expo-linking";
+import {
+  Contact,
+  ContactField,
+  getPermissionsAsync,
+  requestPermissionsAsync,
+} from "expo-contacts";
 import * as SMS from "expo-sms";
 
 import ScreenHeader from "@/app/components/ui/ScreenHeader";
 import ThemedText from "@/app/components/ui/ThemedText";
-import Input from "@/app/components/ui/Input";
 import PrimaryButton from "@/app/components/ui/PrimaryButton";
 import PressableScale from "@/app/components/ui/PressableScale";
+import AppIcon from "@/app/components/ui/AppIcon";
 import { useTheme } from "@/app/context/ThemeContext";
-import { useThemeColors } from "@/app/theme";
-import { radii, spacing } from "@/app/theme/spacing";
+import { useThemeColors, fontFamily } from "@/app/theme";
+import { radii, shadows, spacing } from "@/app/theme/spacing";
 import { showAlert } from "@/app/utils/showAlert";
 import { useLanguage } from "@/app/hooks/useLanguage";
 import { translateNow } from "@/app/hooks/useTranslation";
 import { useAdminAccess } from "@/app/hooks/useAdminAccess";
+import {
+  COUNTRIES,
+  PLATFORM_OPTIONS,
+  buildDefaultInviteBody,
+  buildInviteMessage,
+  buildManualPhone,
+  getInitials,
+  getStoreLinks,
+  hasContactsAccess,
+  isValidPhone,
+  mapContactDetails,
+  type ContactRecipient,
+  type PlatformChoice,
+} from "@/app/utils/inviteCustomers";
 
-const IOS_STORE_URL = "https://apps.apple.com/us/app/tunsiska-mega-services/id6765942795";
-const ANDROID_STORE_URL = "https://play.google.com/store/apps/details?id=com.alcatrazdev.tunisiskaservices";
-
-type PlatformChoice = "both" | "ios" | "android";
-
-const COUNTRY_CODES = [
-  { code: "+46", label: "Sweden (+46)" },
-  { code: "+216", label: "Tunisia (+216)" },
-  { code: "+1", label: "USA/Canada (+1)" },
-  { code: "+44", label: "UK (+44)" },
-  { code: "+49", label: "Germany (+49)" },
-  { code: "+33", label: "France (+33)" },
-  { code: "+39", label: "Italy (+39)" },
-  { code: "+34", label: "Spain (+34)" },
-  { code: "+31", label: "Netherlands (+31)" },
-  { code: "+32", label: "Belgium (+32)" },
-  { code: "+41", label: "Switzerland (+41)" },
-  { code: "+43", label: "Austria (+43)" },
-  { code: "+45", label: "Denmark (+45)" },
-  { code: "+47", label: "Norway (+47)" },
-  { code: "+358", label: "Finland (+358)" },
-];
-
-function buildDefaultMessage(name: string, platform: PlatformChoice, lang: string): string {
-  const recipient = name.trim() || "";
-  const hi = translateNow("Hi", lang);
-  const greeting = recipient ? `${hi} ${recipient}, ` : `${hi}, `;
-  const body = translateNow(
-    "download Tunisiska Mega Services to book transport between Sweden and Tunisia.",
-    lang
-  );
-  const links: string[] = [];
-  if (platform === "both" || platform === "ios") {
-    links.push(`iPhone: ${IOS_STORE_URL}`);
-  }
-  if (platform === "both" || platform === "android") {
-    links.push(`Android: ${ANDROID_STORE_URL}`);
-  }
-  return `${greeting}${body}\n\n${links.join("\n")}`;
-}
-
-function isValidPhone(phone: string): boolean {
-  const digits = phone.replace(/\D/g, "");
-  return digits.length >= 7 && digits.length <= 15;
-}
+const CONTACT_FIELDS = [
+  ContactField.FULL_NAME,
+  ContactField.GIVEN_NAME,
+  ContactField.FAMILY_NAME,
+  ContactField.PHONES,
+  ContactField.THUMBNAIL,
+  ContactField.IMAGE,
+] as const;
 
 export default function AdminInviteCustomersScreen() {
   const theme = useThemeColors();
   const { resolvedTheme } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { language } = useLanguage();
   const { isAdmin, loading } = useAdminAccess();
   const tr = useCallback((text: string) => translateNow(text, language), [language]);
+  const isRTL = language === "ar";
 
-  const [recipientName, setRecipientName] = useState("");
+  const [contact, setContact] = useState<ContactRecipient | null>(null);
+  const [manualName, setManualName] = useState("");
   const [countryCode, setCountryCode] = useState("+46");
   const [phoneNumber, setPhoneNumber] = useState("");
   const [platform, setPlatform] = useState<PlatformChoice>("both");
-  const [message, setMessage] = useState(() => buildDefaultMessage("", "both", language));
+  const [body, setBody] = useState(() => buildDefaultInviteBody("", tr));
   const [messageEdited, setMessageEdited] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [sending, setSending] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [countryModalOpen, setCountryModalOpen] = useState(false);
+  const [failedAvatarUri, setFailedAvatarUri] = useState<string | null>(null);
 
-  // Regenerate default message when platform or name changes unless user edited.
-  React.useEffect(() => {
-    if (!messageEdited) {
-      setMessage(buildDefaultMessage(recipientName, platform, language));
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!loading && !isAdmin) {
+      router.replace("/(tabs)/profile");
     }
-  }, [recipientName, platform, language, messageEdited]);
+  }, [loading, isAdmin, router]);
+
+  const recipientName = contact ? contact.name : manualName.trim();
+
+  // Keep the default message in sync with the recipient name and language
+  // until the admin edits the message.
+  useEffect(() => {
+    if (!messageEdited) {
+      setBody(buildDefaultInviteBody(recipientName, tr));
+    }
+  }, [recipientName, tr, messageEdited]);
+
+  const selectedContactPhone = useMemo(() => {
+    if (!contact) return "";
+    const found = contact.phones.find((entry) => entry.id === contact.selectedPhoneId);
+    return found?.number || contact.phones[0]?.number || "";
+  }, [contact]);
 
   const fullPhone = useMemo(() => {
-    const trimmed = phoneNumber.trim();
-    if (!trimmed) return "";
-    if (trimmed.startsWith("+")) return trimmed.replace(/\s/g, "");
-    const digits = trimmed.replace(/\D/g, "");
-    if (!digits) return "";
-    return `${countryCode}${digits}`;
-  }, [countryCode, phoneNumber]);
+    if (contact) return selectedContactPhone;
+    return buildManualPhone(countryCode, phoneNumber);
+  }, [contact, selectedContactPhone, countryCode, phoneNumber]);
+
+  const storeLinks = useMemo(() => getStoreLinks(platform, tr), [platform, tr]);
+
+  const fullMessage = useMemo(
+    () => buildInviteMessage(body, platform, tr),
+    [body, platform, tr]
+  );
 
   const resetMessage = useCallback(() => {
-    setMessage(buildDefaultMessage(recipientName, platform, language));
+    setBody(buildDefaultInviteBody(recipientName, tr));
     setMessageEdited(false);
-  }, [recipientName, platform, language]);
+  }, [recipientName, tr]);
 
   const handlePickContact = useCallback(async () => {
+    if (picking) return;
+    setPicking(true);
     try {
-      const perm = await Contacts.requestPermissionsAsync();
-      if (perm.status !== "granted") {
-        await showAlert(tr("Contact permission denied."), tr("Contact permission denied."));
+      let permission = await getPermissionsAsync();
+      if (!hasContactsAccess(permission)) {
+        permission = await requestPermissionsAsync();
+      }
+      if (!hasContactsAccess(permission)) {
+        await showAlert(
+          tr("Contact permission denied."),
+          tr("Allow contacts access in Settings to pick a contact."),
+          [
+            { text: tr("Cancel"), style: "cancel" },
+            { text: tr("Open Settings"), onPress: () => void Linking.openSettings() },
+          ]
+        );
         return;
       }
-      const contact = await Contacts.presentContactPickerAsync();
-      if (!contact) {
-        return; // cancelled
-      }
-      const name = contact.name || [contact.firstName, contact.lastName].filter(Boolean).join(" ");
-      const phone = contact.phoneNumbers?.[0]?.number;
-      if (!phone) {
-        await showAlert(tr("No phone number"), tr("No phone number"));
-        return;
-      }
-      setRecipientName(name || "");
-      const cleaned = phone.replace(/\s/g, "");
-      setPhoneNumber(cleaned);
-      setMessageEdited(false);
-    } catch (e) {
-      console.warn("Contact picker failed:", e);
-      await showAlert(tr("Contact permission denied."), String(e));
-    }
-  }, [tr]);
 
-  const handleSendSMS = useCallback(async () => {
+      // Class-based API (expo-contacts 58). The legacy
+      // presentContactPickerAsync export throws at runtime.
+      const picked = await Contact.presentPicker();
+      if (!picked) return; // User cancelled the native picker.
+
+      const details = await picked.getDetails(CONTACT_FIELDS);
+      const mapped = mapContactDetails(details);
+
+      if (!mapped.phones.length) {
+        await showAlert(
+          tr("No phone number"),
+          tr("This contact has no phone number. Enter a number manually.")
+        );
+        return;
+      }
+
+      setContact(mapped);
+      setMessageEdited(false);
+    } catch (error) {
+      console.warn("Contact picker failed:", error);
+      await showAlert(
+        tr("Could not open contacts"),
+        tr("Close Contacts and try again, or enter the number manually.")
+      );
+    } finally {
+      setPicking(false);
+    }
+  }, [picking, tr]);
+
+  const handleRemoveRecipient = useCallback(() => {
+    setContact(null);
+    setFailedAvatarUri(null);
+  }, []);
+
+  const requirePhone = useCallback(async (): Promise<string | null> => {
     if (!fullPhone) {
-      await showAlert(tr("Invalid phone number"), tr("Invalid phone number"));
-      return;
+      await showAlert(tr("Add a recipient first."), "");
+      return null;
     }
     if (!isValidPhone(fullPhone)) {
-      await showAlert(tr("Invalid phone number"), tr("Invalid phone number"));
-      return;
+      await showAlert(tr("Invalid phone number"), tr("Enter a valid phone number."));
+      return null;
     }
-    const available = await SMS.isAvailableAsync();
+    return fullPhone;
+  }, [fullPhone, tr]);
+
+  const handleSendSMS = useCallback(async () => {
+    const phone = await requirePhone();
+    if (!phone) return;
+    const available = await SMS.isAvailableAsync().catch(() => false);
     if (!available) {
-      await showAlert(tr("SMS is not available on this device."), tr("SMS is not available on this device."));
+      await showAlert(tr("SMS is not available on this device."), "");
       return;
     }
     setSending(true);
     try {
-      const result = await SMS.sendSMSAsync([fullPhone], message);
-      if (result.result === "cancelled") {
-        await showAlert(tr("Invitation cancelled."), tr("Invitation cancelled."));
-      }
-    } catch (e) {
-      console.warn("SMS failed:", e);
-      await showAlert(tr("SMS is not available on this device."), String(e));
+      await SMS.sendSMSAsync([phone], fullMessage);
+    } catch (error) {
+      console.warn("SMS failed:", error);
+      await showAlert(tr("SMS is not available on this device."), "");
     } finally {
       setSending(false);
     }
-  }, [fullPhone, message, tr]);
+  }, [requirePhone, fullMessage, tr]);
 
   const handleWhatsApp = useCallback(async () => {
-    if (!fullPhone) {
-      await showAlert(tr("Invalid phone number"), tr("Invalid phone number"));
-      return;
-    }
-    if (!isValidPhone(fullPhone)) {
-      await showAlert(tr("Invalid phone number"), tr("Invalid phone number"));
-      return;
-    }
-    const url = `whatsapp://send?phone=${fullPhone.replace(/\D/g, "")}&text=${encodeURIComponent(message)}`;
-    const canOpen = await Linking.canOpenURL(url);
-    if (!canOpen) {
-      await showAlert(tr("WhatsApp is not available."), tr("WhatsApp is not available."));
-      return;
-    }
+    const phone = await requirePhone();
+    if (!phone) return;
+    const digits = phone.replace(/\D/g, "");
+    const text = encodeURIComponent(fullMessage);
+    const appUrl = `whatsapp://send?phone=${digits}&text=${text}`;
+    const webUrl = `https://wa.me/${digits}?text=${text}`;
     try {
-      await Linking.openURL(url);
-    } catch (e) {
-      console.warn("WhatsApp failed:", e);
-      await showAlert(tr("WhatsApp is not available."), String(e));
+      const canOpenApp = await Linking.canOpenURL(appUrl).catch(() => false);
+      await Linking.openURL(canOpenApp ? appUrl : webUrl);
+    } catch (error) {
+      console.warn("WhatsApp failed:", error);
+      await showAlert(tr("WhatsApp is not available."), "");
     }
-  }, [fullPhone, message, tr]);
+  }, [requirePhone, fullMessage, tr]);
 
   const handleSystemShare = useCallback(async () => {
     try {
-      const result = await Share.share({ message });
-      if (result.action === Share.dismissedAction) {
-        await showAlert(tr("Invitation cancelled."), tr("Invitation cancelled."));
-      }
-    } catch (e) {
-      console.warn("Share failed:", e);
+      await Share.share({ message: fullMessage });
+    } catch (error) {
+      console.warn("Share failed:", error);
+      await showAlert(tr("Could not share the invitation. Try again."), "");
     }
-  }, [message, tr]);
+  }, [fullMessage, tr]);
 
   const handleCopy = useCallback(async () => {
-    await Clipboard.setStringAsync(message);
-    await showAlert(tr("Message copied."), tr("Message copied."));
-  }, [message, tr]);
+    try {
+      const ok = await Clipboard.setStringAsync(fullMessage);
+      if (!ok) throw new Error("copy_failed");
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch (error) {
+      console.warn("Copy failed:", error);
+      await showAlert(tr("Could not copy the message. Try again."), "");
+    }
+  }, [fullMessage, tr]);
 
-  if (loading) {
+  if (loading || !isAdmin) {
     return (
-      <SafeAreaView style={{ flex: 1, backgroundColor: theme.canvas, alignItems: "center", justifyContent: "center" }}>
+      <SafeAreaView
+        style={{
+          flex: 1,
+          backgroundColor: theme.canvas,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
         <StatusBar style={resolvedTheme === "dark" ? "light" : "dark"} />
+        <ActivityIndicator color={theme.primary} />
       </SafeAreaView>
     );
-  }
-
-  if (!isAdmin) {
-    // Guard: non-admins are redirected by layout, but double-check.
-    router.replace("/(tabs)/profile");
-    return null;
   }
 
   const cardStyle = {
     backgroundColor: theme.surface,
     borderRadius: radii.lg,
     borderWidth: 1,
-    borderColor: theme.border,
+    borderColor: theme.borderSubtle,
     padding: spacing.lg,
     gap: spacing.md,
+    ...shadows.sm,
   };
 
-  const platformOptions: { key: PlatformChoice; label: string }[] = [
-    { key: "both", label: tr("Both") },
-    { key: "ios", label: tr("iPhone") },
-    { key: "android", label: tr("Android") },
-  ];
+  const sectionLabelStyle = {
+    letterSpacing: 0.7,
+    textTransform: "uppercase" as const,
+  };
+
+  const inputStyle = {
+    height: 48,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: theme.border,
+    backgroundColor: theme.surfaceAlt,
+    paddingHorizontal: spacing.md,
+    color: theme.textPrimary,
+    fontFamily: fontFamily.regular,
+    fontSize: 15,
+    textAlign: isRTL ? ("right" as const) : ("left" as const),
+  };
+
+  const messageInputStyle = {
+    minHeight: 112,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: theme.border,
+    backgroundColor: theme.surfaceAlt,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    color: theme.textPrimary,
+    fontFamily: fontFamily.regular,
+    fontSize: 15,
+    lineHeight: 22,
+    textAlignVertical: "top" as const,
+    textAlign: isRTL ? ("right" as const) : ("left" as const),
+  };
+
+  const currentCountry =
+    COUNTRIES.find((country) => country.code === countryCode) || COUNTRIES[0];
 
   return (
     <SafeAreaView edges={["top", "left", "right"]} style={{ flex: 1, backgroundColor: theme.canvas }}>
       <StatusBar style={resolvedTheme === "dark" ? "light" : "dark"} />
-      <ScreenHeader title={tr("Invite Customers")} subtitle={tr("Invite customers to download the app")} showBack />
-      <ScrollView contentContainerStyle={{ paddingHorizontal: spacing.gutter, paddingBottom: 48, gap: spacing.lg }}>
-        <View style={cardStyle}>
-          <ThemedText variant="headline">{tr("Pick contact")}</ThemedText>
-          <PrimaryButton label={tr("Pick contact")} onPress={handlePickContact} />
-          <ThemedText variant="caption" tone="secondary">{tr("Manual entry")}</ThemedText>
-        </View>
+      <ScreenHeader
+        title={tr("Invite Customers")}
+        subtitle={tr("Invite customers to download the app")}
+        showBack
+      />
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{
+            paddingHorizontal: spacing.gutter,
+            paddingTop: spacing.xs,
+            paddingBottom: spacing.huge + insets.bottom,
+            gap: spacing.lg,
+          }}
+        >
+          {/* Recipient */}
+          <View style={cardStyle}>
+            <ThemedText variant="overline" tone="secondary" style={sectionLabelStyle}>
+              {tr("Recipient")}
+            </ThemedText>
 
-        <View style={cardStyle}>
-          <ThemedText variant="headline">{tr("Recipient name")}</ThemedText>
-          <Input
-            value={recipientName}
-            onChangeText={(t) => { setRecipientName(t); setMessageEdited(false); }}
-            placeholder={tr("Recipient name")}
-          />
-          <ThemedText variant="headline">{tr("Country code")}</ThemedText>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 44 }}>
-            <View style={{ flexDirection: "row", gap: spacing.sm }}>
-              {COUNTRY_CODES.map((c) => (
-                <PressableScale
-                  key={c.code}
-                  onPress={() => setCountryCode(c.code)}
+            {contact ? (
+              <View style={{ gap: spacing.md }}>
+                <View
                   style={{
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: spacing.sm,
-                    borderRadius: radii.md,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: spacing.md,
+                    borderRadius: radii.lg,
                     borderWidth: 1,
-                    borderColor: countryCode === c.code ? theme.primary : theme.border,
-                    backgroundColor: countryCode === c.code ? theme.primarySoft : theme.canvas,
+                    borderColor: theme.borderSubtle,
+                    backgroundColor: theme.surfaceAlt,
+                    padding: spacing.md,
                   }}
                 >
-                  <ThemedText variant="caption">{c.code}</ThemedText>
+                  {contact.avatarUri && failedAvatarUri !== contact.avatarUri ? (
+                    <Image
+                      key={contact.avatarUri}
+                      source={{ uri: contact.avatarUri }}
+                      onError={() => setFailedAvatarUri(contact.avatarUri)}
+                      style={{
+                        width: 46,
+                        height: 46,
+                        borderRadius: 23,
+                        backgroundColor: theme.surfaceSunken,
+                      }}
+                    />
+                  ) : (
+                    <View
+                      style={{
+                        width: 46,
+                        height: 46,
+                        borderRadius: 23,
+                        backgroundColor: theme.primarySoft,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <ThemedText
+                        variant="headline"
+                        translate={false}
+                        style={{ color: theme.primary }}
+                      >
+                        {getInitials(contact.name)}
+                      </ThemedText>
+                    </View>
+                  )}
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <ThemedText variant="headline" numberOfLines={1}>
+                      {contact.name || tr("Customer")}
+                    </ThemedText>
+                    <ThemedText variant="bodySm" tone="secondary" numberOfLines={1} translate={false}>
+                      {selectedContactPhone}
+                    </ThemedText>
+                  </View>
+                  <PressableScale
+                    onPress={() => void handlePickContact()}
+                    haptic="selection"
+                    accessibilityRole="button"
+                    accessibilityLabel={tr("Change")}
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: radii.pill,
+                      borderWidth: 1,
+                      borderColor: theme.border,
+                      backgroundColor: theme.surface,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <AppIcon name="swap-horizontal" size={18} color={theme.primary} />
+                  </PressableScale>
+                  <PressableScale
+                    onPress={handleRemoveRecipient}
+                    haptic="light"
+                    accessibilityRole="button"
+                    accessibilityLabel={tr("Remove")}
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: radii.pill,
+                      borderWidth: 1,
+                      borderColor: theme.border,
+                      backgroundColor: theme.surface,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <AppIcon name="close" size={18} color={theme.textSecondary} />
+                  </PressableScale>
+                </View>
+
+                {contact.phones.length > 1 ? (
+                  <View style={{ gap: spacing.sm }}>
+                    <ThemedText variant="caption" tone="secondary">
+                      {tr("Select number")}
+                    </ThemedText>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }}>
+                      {contact.phones.map((entry) => {
+                        const selected = entry.id === contact.selectedPhoneId;
+                        return (
+                          <PressableScale
+                            key={entry.id}
+                            onPress={() =>
+                              setContact((previous) =>
+                                previous ? { ...previous, selectedPhoneId: entry.id } : previous
+                              )
+                            }
+                            haptic="selection"
+                            accessibilityRole="button"
+                            accessibilityLabel={entry.number}
+                            accessibilityState={{ selected }}
+                            style={{
+                              paddingHorizontal: spacing.md,
+                              paddingVertical: spacing.sm,
+                              borderRadius: radii.pill,
+                              borderWidth: 1,
+                              borderColor: selected ? theme.primary : theme.border,
+                              backgroundColor: selected ? theme.primarySoft : theme.canvas,
+                            }}
+                          >
+                            <ThemedText
+                              variant="caption"
+                              translate={false}
+                              style={{
+                                color: selected ? theme.primary : theme.textSecondary,
+                                fontWeight: "600",
+                              }}
+                            >
+                              {entry.number}
+                            </ThemedText>
+                          </PressableScale>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <View style={{ gap: spacing.md }}>
+                <PrimaryButton
+                  label={tr("Pick from contacts")}
+                  icon="people-outline"
+                  variant="secondary"
+                  onPress={() => void handlePickContact()}
+                  loading={picking}
+                />
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                  <View style={{ flex: 1, height: 1, backgroundColor: theme.separator }} />
+                  <ThemedText variant="caption" tone="tertiary">
+                    {tr("Manual entry")}
+                  </ThemedText>
+                  <View style={{ flex: 1, height: 1, backgroundColor: theme.separator }} />
+                </View>
+
+                <TextInput
+                  value={manualName}
+                  onChangeText={setManualName}
+                  placeholder={tr("Recipient name")}
+                  placeholderTextColor={theme.textQuaternary}
+                  accessibilityLabel={tr("Recipient name")}
+                  autoCapitalize="words"
+                  autoCorrect={false}
+                  style={inputStyle}
+                />
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                  <PressableScale
+                    onPress={() => setCountryModalOpen(true)}
+                    haptic="selection"
+                    accessibilityRole="button"
+                    accessibilityLabel={`${tr("Country code")}: ${currentCountry.code}`}
+                    style={{
+                      height: 48,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: spacing.md,
+                      borderRadius: radii.md,
+                      borderWidth: 1,
+                      borderColor: theme.border,
+                      backgroundColor: theme.surfaceAlt,
+                    }}
+                  >
+                    <ThemedText variant="bodySm" translate={false} style={{ fontWeight: "700" }}>
+                      {currentCountry.code}
+                    </ThemedText>
+                    <AppIcon name="chevron-down" size={14} color={theme.textTertiary} />
+                  </PressableScale>
+
+                  <TextInput
+                    value={phoneNumber}
+                    onChangeText={(text) => setPhoneNumber(text.replace(/\D/g, ""))}
+                    placeholder={tr("Phone number")}
+                    placeholderTextColor={theme.textQuaternary}
+                    accessibilityLabel={tr("Phone number")}
+                    keyboardType="phone-pad"
+                    maxLength={15}
+                    style={[inputStyle, { flex: 1 }]}
+                  />
+                </View>
+              </View>
+            )}
+          </View>
+
+          {/* Platform */}
+          <View style={cardStyle}>
+            <ThemedText variant="overline" tone="secondary" style={sectionLabelStyle}>
+              {tr("Platform")}
+            </ThemedText>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                backgroundColor: theme.surfaceAlt,
+                borderRadius: radii.md,
+                borderWidth: 1,
+                borderColor: theme.borderSubtle,
+                padding: 4,
+                gap: 4,
+              }}
+            >
+              {PLATFORM_OPTIONS.map((option) => {
+                const selected = platform === option.key;
+                return (
+                  <PressableScale
+                    key={option.key}
+                    onPress={() => setPlatform(option.key)}
+                    haptic="selection"
+                    accessibilityRole="button"
+                    accessibilityLabel={tr(option.label)}
+                    accessibilityState={{ selected }}
+                    pressedScale={0.97}
+                    style={{
+                      flex: 1,
+                      height: 42,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 6,
+                      borderRadius: radii.sm + 2,
+                      backgroundColor: selected ? theme.surface : "transparent",
+                      ...(selected ? shadows.sm : null),
+                    }}
+                  >
+                    <AppIcon
+                      name={option.icon}
+                      size={17}
+                      color={selected ? theme.primary : theme.textTertiary}
+                    />
+                    <ThemedText
+                      variant="bodySm"
+                      style={{
+                        color: selected ? theme.primary : theme.textSecondary,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {option.label}
+                    </ThemedText>
+                  </PressableScale>
+                );
+              })}
+            </View>
+          </View>
+
+          {/* Invitation message */}
+          <View style={cardStyle}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: spacing.sm,
+                minHeight: 22,
+              }}
+            >
+              <ThemedText variant="overline" tone="secondary" style={sectionLabelStyle}>
+                {tr("Invitation message")}
+              </ThemedText>
+              {messageEdited ? (
+                <PressableScale
+                  onPress={resetMessage}
+                  haptic="selection"
+                  accessibilityRole="button"
+                  accessibilityLabel={tr("Reset to default")}
+                  style={{ paddingVertical: 2, paddingHorizontal: 4 }}
+                >
+                  <ThemedText
+                    variant="caption"
+                    style={{ color: theme.primary, fontWeight: "600" }}
+                  >
+                    {tr("Reset to default")}
+                  </ThemedText>
                 </PressableScale>
+              ) : null}
+            </View>
+
+            <TextInput
+              value={body}
+              onChangeText={(text) => {
+                setBody(text);
+                setMessageEdited(true);
+              }}
+              multiline
+              placeholder={tr("Invitation message")}
+              placeholderTextColor={theme.textQuaternary}
+              accessibilityLabel={tr("Invitation message")}
+              style={messageInputStyle}
+            />
+
+            <View style={{ gap: spacing.sm }}>
+              {storeLinks.map((link) => (
+                <View
+                  key={link.key}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: spacing.sm,
+                    borderRadius: radii.md,
+                    borderWidth: 1,
+                    borderColor: theme.borderSubtle,
+                    backgroundColor: theme.surfaceAlt,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm,
+                  }}
+                >
+                  <AppIcon name={link.icon} size={16} color={theme.textSecondary} />
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <ThemedText variant="caption" tone="secondary">
+                      {link.label}
+                    </ThemedText>
+                    <ThemedText
+                      variant="caption"
+                      translate={false}
+                      selectable
+                      style={{ color: theme.primary }}
+                    >
+                      {link.url}
+                    </ThemedText>
+                  </View>
+                </View>
               ))}
             </View>
-          </ScrollView>
-          <ThemedText variant="headline">{tr("Phone number")}</ThemedText>
-          <Input
-            value={phoneNumber}
-            onChangeText={(t) => setPhoneNumber(t.replace(/[^\d+]/g, ""))}
-            placeholder={tr("Phone number")}
-            keyboardType="phone-pad"
-          />
-          {fullPhone ? (
-            <ThemedText variant="caption" tone="secondary">{tr("Preview")}: {recipientName ? `${recipientName} — ` : ""}{fullPhone}</ThemedText>
-          ) : null}
-        </View>
+          </View>
 
-        <View style={cardStyle}>
-          <ThemedText variant="headline">{tr("Platform")}</ThemedText>
-          <View style={{ flexDirection: "row", gap: spacing.sm }}>
-            {platformOptions.map((opt) => (
+          {/* Sharing actions */}
+          <View style={{ gap: spacing.sm }}>
+            <ThemedText
+              variant="overline"
+              tone="secondary"
+              style={[sectionLabelStyle, { marginLeft: 4 }]}
+            >
+              {tr("Send invitation")}
+            </ThemedText>
+
+            <View style={{ flexDirection: "row", gap: spacing.sm }}>
+              <View style={{ flex: 1 }}>
+                <PrimaryButton
+                  label={tr("Send SMS")}
+                  icon="chatbubble-outline"
+                  onPress={() => void handleSendSMS()}
+                  loading={sending}
+                />
+              </View>
               <PressableScale
-                key={opt.key}
-                onPress={() => { setPlatform(opt.key); setMessageEdited(false); }}
+                onPress={() => void handleWhatsApp()}
+                haptic="light"
+                accessibilityRole="button"
+                accessibilityLabel={tr("WhatsApp")}
+                pressedScale={0.985}
+                pressedOpacity={0.94}
                 style={{
                   flex: 1,
-                  paddingVertical: spacing.sm,
+                  height: 48,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: spacing.sm,
+                  paddingHorizontal: spacing.md,
                   borderRadius: radii.md,
                   borderWidth: 1,
-                  borderColor: platform === opt.key ? theme.primary : theme.border,
-                  backgroundColor: platform === opt.key ? theme.primarySoft : theme.canvas,
-                  alignItems: "center",
+                  borderColor: "rgba(37, 211, 102, 0.35)",
+                  backgroundColor: "rgba(37, 211, 102, 0.12)",
                 }}
               >
-                <ThemedText variant="bodySm" style={{ color: platform === opt.key ? theme.primary : theme.textPrimary, fontWeight: "600" }}>
-                  {opt.label}
+                <AppIcon name="logo-whatsapp" size={18} color="#25D366" />
+                <ThemedText variant="button" translate={false} style={{ color: theme.textPrimary }}>
+                  {tr("WhatsApp")}
                 </ThemedText>
               </PressableScale>
-            ))}
+            </View>
+
+            <View style={{ flexDirection: "row", gap: spacing.sm }}>
+              <View style={{ flex: 1 }}>
+                <PrimaryButton
+                  label={tr("Share")}
+                  accessibilityLabel={tr("System share")}
+                  icon="share-outline"
+                  variant="secondary"
+                  onPress={() => void handleSystemShare()}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <PrimaryButton
+                  label={copied ? tr("Copied") : tr("Copy")}
+                  accessibilityLabel={tr("Copy invitation")}
+                  icon={copied ? "checkmark" : "copy-outline"}
+                  variant="secondary"
+                  onPress={() => void handleCopy()}
+                />
+              </View>
+            </View>
           </View>
-        </View>
 
-        <View style={cardStyle}>
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <ThemedText variant="headline">{tr("Invitation message")}</ThemedText>
-            <PressableScale onPress={resetMessage}>
-              <ThemedText variant="caption" style={{ color: theme.primary }}>{tr("Reset to default")}</ThemedText>
-            </PressableScale>
-          </View>
-          <ThemedText variant="caption" tone="secondary">{tr("Review and confirm the message before sending.")}</ThemedText>
-          <Input
-            value={message}
-            onChangeText={(t) => { setMessage(t); setMessageEdited(true); }}
-            multiline
-            style={{ minHeight: 140, textAlignVertical: "top" }}
-          />
-        </View>
+          <ThemedText
+            variant="footnote"
+            tone="tertiary"
+            align="center"
+            style={{ marginTop: spacing.xs }}
+          >
+            {tr("Contacts stay on this device. Nothing is sent automatically.")}
+          </ThemedText>
+        </ScrollView>
+      </KeyboardAvoidingView>
 
-        <View style={cardStyle}>
-          <ThemedText variant="headline">{tr("Preview")}</ThemedText>
-          <ThemedText variant="bodySm" tone="secondary" selectable>{message}</ThemedText>
-        </View>
-
-        <View style={{ gap: spacing.sm }}>
-          <PrimaryButton label={tr("Send SMS")} onPress={handleSendSMS} loading={sending} />
-          <PrimaryButton label={tr("Share on WhatsApp")} onPress={handleWhatsApp} variant="secondary" />
-          <PrimaryButton label={tr("System share")} onPress={handleSystemShare} variant="secondary" />
-          <PrimaryButton label={tr("Copy message")} onPress={handleCopy} variant="secondary" />
-        </View>
-      </ScrollView>
+      {/* Country code sheet */}
+      <Modal
+        visible={countryModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setCountryModalOpen(false)}
+      >
+        <Pressable
+          style={{
+            flex: 1,
+            backgroundColor: theme.overlay,
+            justifyContent: "flex-end",
+          }}
+          onPress={() => setCountryModalOpen(false)}
+          accessibilityLabel={tr("Cancel")}
+        >
+          <Pressable
+            onPress={() => {}}
+            style={{
+              backgroundColor: theme.surface,
+              borderTopLeftRadius: radii.xl,
+              borderTopRightRadius: radii.xl,
+              paddingTop: spacing.sm,
+              paddingBottom: spacing.lg + insets.bottom,
+              maxHeight: "72%",
+              ...shadows.lg,
+            }}
+          >
+            <View style={{ alignItems: "center", paddingBottom: spacing.sm }}>
+              <View
+                style={{
+                  width: 36,
+                  height: 4,
+                  borderRadius: 2,
+                  backgroundColor: theme.border,
+                }}
+              />
+            </View>
+            <ThemedText
+              variant="title3"
+              style={{ paddingHorizontal: spacing.gutter, marginBottom: spacing.sm }}
+            >
+              {tr("Country code")}
+            </ThemedText>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {COUNTRIES.map((country) => {
+                const selected = country.code === countryCode;
+                return (
+                  <PressableScale
+                    key={country.code}
+                    onPress={() => {
+                      setCountryCode(country.code);
+                      setCountryModalOpen(false);
+                    }}
+                    haptic="selection"
+                    accessibilityRole="button"
+                    accessibilityLabel={`${tr(country.name)} ${country.code}`}
+                    accessibilityState={{ selected }}
+                    style={{
+                      minHeight: 48,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: spacing.md,
+                      paddingHorizontal: spacing.gutter,
+                      paddingVertical: spacing.sm,
+                      backgroundColor: selected ? theme.primarySoft : "transparent",
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <ThemedText variant="bodySm" style={{ fontWeight: "600" }}>
+                        {tr(country.name)}
+                      </ThemedText>
+                    </View>
+                    <ThemedText
+                      variant="bodySm"
+                      translate={false}
+                      style={{ color: selected ? theme.primary : theme.textSecondary }}
+                    >
+                      {country.code}
+                    </ThemedText>
+                    <View style={{ width: 20, alignItems: "center" }}>
+                      {selected ? (
+                        <AppIcon name="checkmark" size={18} color={theme.primary} />
+                      ) : null}
+                    </View>
+                  </PressableScale>
+                );
+              })}
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
